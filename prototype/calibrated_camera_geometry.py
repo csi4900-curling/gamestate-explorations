@@ -236,15 +236,24 @@ class CalibratedCameraGeometry:
         self.wall_seconds += time.perf_counter()-start
         return result
 
-    def point_supported(self, panel, normalized_pixel):
+    def point_support(self, panel, normalized_pixel):
+        """Whether a point can be projected, and the reason when it cannot.
+
+        A missing alignment is a registration gap, not a point outside the calibrated image
+        region; the two were previously reported as one status.
+        """
         if panel not in self._current:
-            return False
+            return False, 'alignment_unavailable'
         anchor, current_to_anchor = self._current[panel]
         if anchor['record']['projection_scope'] in ('perspective_constrained','operator_template_alignment'):
-            return True
+            return True, 'supported'
         p = project(current_to_anchor, [normalized_pixel])[0] / [640., 360.]
         hull = np.asarray(anchor['record']['image_hull_normalized'], np.float32)
-        return cv2.pointPolygonTest(hull, tuple(map(float, p)), False) >= 0
+        inside = cv2.pointPolygonTest(hull, tuple(map(float, p)), False) >= 0
+        return inside, 'supported' if inside else 'outside_calibrated_region'
+
+    def point_supported(self, panel, normalized_pixel):
+        return self.point_support(panel, normalized_pixel)[0]
 
     def provenance(self):
         return {'mode': 'explicit_source_calibration_v1', 'bundle': str(self.bundle_path),

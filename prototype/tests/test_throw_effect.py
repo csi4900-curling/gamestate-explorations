@@ -22,6 +22,41 @@ def delivered():
     return moving+still([0.0, 0.0], 15.1, 40.0)
 
 
+def test_struck_stone_in_play_before_the_event_is_not_scored_as_a_delivery():
+    """A stone already lying in play just before the event was struck; it is not this delivery."""
+    resting = still([0.0, 5.0], 0.0, 99.0)
+    struck = resting + [(round(99.1 + i * 0.1, 1), [0.0, 5.0 + i * 0.2]) for i in range(20)]
+    struck += still([0.0, 9.0], 101.1, 140.0)
+    later = dict(record(), crossing_time_s=100.0)
+    result = effect(later, {'right': {9: struck}}, search_end_s=140.0, **GEOMETRY)
+    assert result['status'] == 'unresolved'
+    assert result['reason'] == 'delivered_stone_already_in_play_before_event'
+    assert result['delivered_tracker_id'] == 9
+
+
+def test_reused_tracker_id_anchors_the_window_at_this_event():
+    """A tracker ID first seen long before the event must not drag the window back to it."""
+    far = still([0.0, 9.0], 0.0, 99.0)  # beyond the hog line, never in play
+    moving = [(round(99.1 + i * 0.1, 1), [0.0, 9.0 - 9.0 * i / 50]) for i in range(51)]
+    track = far + moving + still([0.0, 0.0], 104.2, 140.0)
+    later = dict(record(), crossing_time_s=100.0)
+    result = effect(later, {'right': {9: track}}, search_end_s=140.0, **GEOMETRY)
+    assert result['status'] == 'review_proposal'
+    assert result['arrival_time_s'] >= 99.9  # anchored at this event, not at the earlier stone
+    # Half-window medians can accept a window starting up to half a window before rest.
+    assert result['settle_interval_s'][0] >= 103.0
+
+
+def test_moving_stone_already_past_the_hog_line_is_still_a_delivery():
+    """A sample just before the interpolated crossing can already map past the hog line."""
+    track = [(round(90.0 + i * 0.2, 1), [0.0, 8.0 - 0.1 * i]) for i in range(31)]
+    track += still([0.0, 5.0], 96.2, 140.0)
+    later = dict(record(), crossing_time_s=93.32)
+    result = effect(later, {'right': {9: track}}, search_end_s=140.0, **GEOMETRY)
+    assert result['status'] == 'review_proposal'
+    assert result.get('reason') is None
+
+
 def test_board_is_taken_at_first_quiet_window_not_later_handling():
     guard = still([1.0, 3.0], 0.0, 25.0)+[(round(25.1+i*0.1, 1), [1.0+i*0.05, 3.0]) for i in range(50)]
     result = effect(record(), {'right': {9: delivered(), 1: guard}}, search_end_s=40.0, **GEOMETRY)

@@ -93,6 +93,11 @@ def run(video,output,config_path,checkpoint,*,start,end,source_id,match_state_co
     aux_schedule_crossings=None
     if match_state_config is not None:
         from prototype.match_observation import MatchObserver
+        from prototype.frozen_panel import scan as scan_frozen_panels
+        # Diagnostic pre-probe on the source file: records sustained low-motion/static
+        # camera-panel intervals for operator review without dropping any frames.
+        frozen_report=scan_frozen_panels(video)
+        (output/'frozen-panels.json').write_text(json.dumps(frozen_report,indent=2))
         observer=MatchObserver(match_state_config,output)
         for name in ('match_observation.py','scoreboard_observation.py'):
             p=Path(__file__).with_name(name)

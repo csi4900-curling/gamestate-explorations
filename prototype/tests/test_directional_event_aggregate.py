@@ -1,6 +1,21 @@
 import json
 from prototype.detection_cache import digest
-from prototype.directional_event_aggregate import build, promote_calibrated_receiving_crossings
+from prototype.directional_event_aggregate import (
+    build, promote_calibrated_receiving_crossings, promote_unclaimed_departure_crossings,
+)
+
+
+def metric_crossing(cid, panel, role, tid, t):
+    return {
+        'id': cid, 'panel': panel, 'role': role, 'track_id': tid, 'crossing_time_s': t,
+        'observed_bracket_s': [t - 0.1, t + 0.1], 'confirmed_at_s': t + 0.1,
+        'crossing_point_normalized': [0.5, 1.0], 'direction': 'negative' if role == 'receiving' else 'positive',
+        'hog_y_m': 6.401 if panel == 'right' else -6.401,
+        'observations': [
+            {'time_s': t - 0.1, 'pixel': [1400.0 if panel == 'right' else 400.0, 600.0]},
+            {'time_s': t + 0.1, 'pixel': [1400.0 if panel == 'right' else 400.0, 580.0]},
+        ],
+    }
 
 
 def test_receiving_primary_links_to_earlier_opposite_panel_departure(tmp_path):
@@ -69,3 +84,82 @@ def test_unclaimed_calibrated_receiving_crossing_is_promoted_without_duplicating
     assert promoted[0]['source'] == 'calibrated_metric_hog_crossing'
     assert updated_roles['M00001']['panel'] == 'right'
     assert updated_roles['M00001']['role'] == 'receiving'
+
+
+def test_reused_tracker_id_later_does_not_claim_an_earlier_crossing():
+    primary = [{'id': 'L00001', 'track_id': 3, 'crossing_time_s': 7835.98,
+                'crossing_point_normalized': [0.24, 0.36]}]
+    roles = {'L00001': {'role': 'receiving', 'panel': 'left', 'status': 'observed'}}
+    metric = [metric_crossing('m1', 'left', 'receiving', 3, 7299.55)]
+    promoted, updated_roles = promote_calibrated_receiving_crossings(primary, roles, metric, 1920, 1080)
+    assert [e['id'] for e in promoted] == ['M00001']
+    assert promoted[0]['crossing_time_s'] == 7299.55
+    assert promoted[0]['source'] == 'calibrated_metric_hog_crossing'
+    assert updated_roles['M00001']['role'] == 'receiving'
+
+
+def test_same_crossing_measured_by_both_lines_is_not_promoted_again():
+    """A slow stone crosses the static pixel line and the calibrated hog line seconds apart.
+
+    The pixel line is static in the image and uses the raw box centre, while the calibrated
+    engine follows the per-frame registration and a height-adjusted position, so the two
+    observations of one crossing are a few seconds apart. They must stay one event: promoting
+    the calibrated one would count the same throw twice.
+    """
+    primary = [{'id': 'L00001', 'track_id': 5596, 'crossing_time_s': 3191.97,
+                'crossing_point_normalized': [0.24, 0.36]}]
+    roles = {'L00001': {'role': 'receiving', 'panel': 'left', 'status': 'observed'}}
+    metric = [metric_crossing('m1', 'left', 'receiving', 5596, 3194.20)]
+    promoted, updated_roles = promote_calibrated_receiving_crossings(primary, roles, metric, 1920, 1080)
+    assert promoted == []
+    assert updated_roles == roles
+
+
+def test_departure_crossing_measured_by_both_lines_is_not_promoted_again():
+    events = [{'id': 'L00001', 'track_id': 1120, 'crossing_time_s': 636.68,
+               'crossing_point_normalized': [0.2, 0.4]}]
+    roles = {'L00001': {'role': 'departure', 'panel': 'left', 'status': 'observed'}}
+    metric = [metric_crossing('d1', 'left', 'departure', 1120, 634.45)]
+    promoted, updated_roles = promote_unclaimed_departure_crossings(events, roles, metric, 1920, 1080)
+    assert promoted == []
+    assert updated_roles == roles
+
+
+def test_receiving_crossing_inside_the_association_window_is_not_promoted():
+    """A flight inside the 35 s association window must not become a second event."""
+    primary = [{'id': 'L00001', 'track_id': 1, 'crossing_time_s': 10.0,
+                'crossing_point_normalized': [0.2, 0.4]}]
+    roles = {'L00001': {'role': 'departure', 'panel': 'left', 'status': 'observed'}}
+    metric = [metric_crossing('m1', 'right', 'receiving', 20, 42.0)]  # flight 32 s
+    promoted, updated_roles = promote_calibrated_receiving_crossings(primary, roles, metric, 1920, 1080)
+    assert promoted == []
+    assert updated_roles == roles
+
+
+def test_departure_crossing_inside_the_association_window_is_not_promoted():
+    events = [{'id': 'M00001', 'track_id': 20, 'crossing_time_s': 42.0,
+               'crossing_point_normalized': [0.9, 0.5]}]
+    roles = {'M00001': {'role': 'receiving', 'panel': 'right',
+                        'status': 'calibrated_metric_hog_crossing'}}
+    metric = [metric_crossing('d1', 'left', 'departure', 10, 10.0)]  # flight 32 s
+    promoted, updated_roles = promote_unclaimed_departure_crossings(events, roles, metric, 1920, 1080)
+    assert promoted == []
+    assert updated_roles == roles
+
+
+def test_unclaimed_departure_crossing_is_promoted_but_paired_departures_are_not():
+    events = [{'id': 'M00001', 'track_id': 20, 'crossing_time_s': 55.0,
+               'crossing_point_normalized': [0.9, 0.5]}]
+    roles = {'M00001': {'role': 'receiving', 'panel': 'right',
+                        'status': 'calibrated_metric_hog_crossing'}}
+    metric = [
+        metric_crossing('d1', 'left', 'departure', 10, 43.0),    # pairs with M00001 -> stays a candidate
+        metric_crossing('d2', 'right', 'departure', 30, 500.0),  # no receiving event -> promoted
+        metric_crossing('d3', 'right', 'departure', 20, 55.1),   # already M00001's own crossing
+    ]
+    promoted, updated_roles = promote_unclaimed_departure_crossings(events, roles, metric, 1920, 1080)
+    assert [e['id'] for e in promoted] == ['D00001']
+    assert promoted[0]['track_id'] == 30 and promoted[0]['crossing_time_s'] == 500.0
+    assert promoted[0]['source'] == 'calibrated_metric_hog_crossing'
+    assert updated_roles['D00001']['role'] == 'departure'
+    assert updated_roles['D00001']['panel'] == 'right'

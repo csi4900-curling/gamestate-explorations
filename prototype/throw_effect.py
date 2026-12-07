@@ -31,6 +31,11 @@ DEFAULTS = {
     'quiet_window_s': 2.0,
     'quiet_search_step_s': 0.5,
     'quiet_tail_s': 3.0,
+    # How far before its own hog crossing a delivered stone may legitimately be first seen in
+    # the receiving panel. Across the saved runs the largest such lead is 14.8 s; the only
+    # longer one was a reused tracker ID first seen 551 s earlier, so the bound separates a
+    # real arrival from a reused ID rather than tuning per recording.
+    'arrival_anchor_max_lead_s': 30.0,
     'provenance': 'Engineering defaults for a development replay; not validated thresholds.',
 }
 
@@ -162,7 +167,7 @@ def throw_extents(aggregate, observations, *, house_radius_m, stone_radius_m, ho
     tracks, registered = load_tracks_and_registration(observations)
     crossings = sorted(e['event_prediction']['crossing_time_s'] for e in aggregate['events'])
 
-    def extent_of(receiver, search_end):
+    def extent_of(receiver, search_end, crossing):
         panel = receiver.get('rink_panel') or {'left_split': 'left', 'right_split': 'right'}[receiver['camera']]
         samples = tracks.get(panel, {}).get(receiver.get('tracker_id'))
         if not samples:
@@ -172,7 +177,13 @@ def throw_extents(aggregate, observations, *, house_radius_m, stone_radius_m, ho
             return in_play(position, hog_y_by_panel[panel], half_width_m=settings['sheet_half_width_m'],
                            house_radius_m=house_radius_m, stone_radius_m=stone_radius_m)
 
-        quiet = quiet_interval(tracks[panel], receiver['tracker_id'], samples[0][0], search_end, region, settings,
+        # Same bounded anchor as effect(): a reused tracker ID must not start this event's
+        # search at an earlier stone's first observation.
+        max_lead = settings['arrival_anchor_max_lead_s']
+        arrival = samples[0][0]
+        if crossing - arrival > max_lead:
+            arrival = next((t for t, _ in samples if t >= crossing - settings['before_guard_s']), arrival)
+        quiet = quiet_interval(tracks[panel], receiver['tracker_id'], arrival, search_end, region, settings,
                                registered_times=registered.get(panel))
         if quiet is None:
             return {'status': 'unresolved', 'reason': 'no_quiet_board_interval_before_next_candidate'}
@@ -189,7 +200,7 @@ def throw_extents(aggregate, observations, *, house_radius_m, stone_radius_m, ho
     for event in aggregate['events']:
         crossing = event['event_prediction']['crossing_time_s']
         search_end = next((t for t in crossings if t > crossing), aggregate['source_interval_s'][1])
-        extents = {s['segment_id']: extent_of(s, search_end) for s in event['segments']
+        extents = {s['segment_id']: extent_of(s, search_end, crossing) for s in event['segments']
                    if s.get('role') == 'receiving' and s.get('pixel_points')}
         # Competing receiving hypotheses are each limited by their own stone; none is chosen here.
         summary = (next(iter(extents.values())) if len(extents) == 1 else
@@ -407,11 +418,44 @@ def effect(record, tracks, *, house_radius_m, stone_radius_m, hog_y_by_panel, se
         return {**base, 'status': 'unresolved', 'reason': 'delivered_track_missing_from_observations'}
     panel_tracks = raw_panel_tracks if mutate_state else {k: list(v) for k, v in raw_panel_tracks.items()}
     working_colours = colours if mutate_state else _clone_colours(colours)
-    arrival = panel_tracks[delivered][0][0]
 
     def region(position):
         return in_play(position, hog_y_by_panel[panel], half_width_m=settings['sheet_half_width_m'],
                        house_radius_m=house_radius_m, stone_radius_m=stone_radius_m)
+
+    samples = panel_tracks[delivered]
+    crossing = record['crossing_time_s']
+    max_lead = settings['arrival_anchor_max_lead_s']
+    # A delivered stone crosses the receiving hog line into play, so it cannot already have
+    # been lying at rest in play immediately before that crossing. A tracker that shows a
+    # quiet window of in-play rest just before this event is a stone that was struck, not a
+    # delivery, and must not be scored as one. Being in play at all is not enough: a sample
+    # just before the interpolated crossing can already map past the hog line.
+    rest_anchor = rest_start = None
+    longest_rest = 0.0
+    for t, p in samples:
+        if not (crossing - max_lead <= t < crossing - settings['before_guard_s']):
+            continue
+        if p is None or not region(p):
+            continue
+        if rest_anchor is not None and math.dist(p, rest_anchor) <= settings['moved_minimum_m']:
+            longest_rest = max(longest_rest, t - rest_start)
+        else:
+            rest_anchor, rest_start = p, t
+    if longest_rest >= settings['quiet_window_s']:
+        return {**base, 'status': 'unresolved',
+                'reason': 'delivered_stone_already_in_play_before_event',
+                'panel': panel, 'delivered_tracker_id': delivered}
+    # Anchor the throw window at this event's arrival. Tracker IDs are reused, so the first
+    # time an ID was ever seen can belong to a different stone minutes earlier and would drag
+    # the whole before/settle window away from this throw. A genuine delivery is first seen at
+    # most 14.8 s before its own crossing, so only a longer lead is re-anchored.
+    arrival = samples[0][0]
+    if crossing - arrival > max_lead:
+        arrival = next((t for t, _ in samples if t >= crossing - settings['before_guard_s']), None)
+        if arrival is None:
+            return {**base, 'status': 'unresolved', 'reason': 'delivered_track_ends_before_event',
+                    'panel': panel, 'delivered_tracker_id': delivered}
 
     settle = quiet_interval(panel_tracks, delivered, arrival, search_end_s, region, settings,
                             registered_times=registered_times)

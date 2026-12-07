@@ -54,7 +54,7 @@ header{height:72px;background:white;border-bottom:1px solid var(--line);display:
 <div><div class="tabs"><button id="throwTab">Throw result</button><button id="boardTab" class="active">Stone observations</button><button id="trajectoryTab">Top-view trajectory</button><button id="throwCrossing" hidden>Go to throw crossing</button><a id="openViewer" target="_blank" rel="noopener">Open viewer ↗</a></div><p id="viewTiming" class="muted"></p><div class="viewer-stack"><iframe id="viewer-throw" data-tab="throw" class="inactive" inert aria-hidden="true" title="Throw result review"></iframe><iframe id="viewer" data-tab="board" title="Synchronized match review"></iframe><iframe id="viewer-trajectory" data-tab="trajectory" class="inactive" inert aria-hidden="true" title="Top-view trajectory review"></iframe></div>
 <section class="panel" id="historyPanel" hidden><label for="historyStone">Stone history</label><select id="historyStone"></select>
 <p id="historyStatus" class="muted"></p><div id="historyThrows" class="review-controls"></div></section>
-<div class="panel" style="margin-top:12px"><strong id="selectedEvent">Select an event to review</strong><div class="review-controls"><button data-label="throw">✓ Throw</button><button data-label="false_detection">✕ False detection</button><button data-label="uncertain">? Uncertain</button><input id="note" placeholder="Review note" style="flex:1"><input id="reviewer" aria-label="Reviewer" value="user" placeholder="Reviewer name" style="width:140px"></div><p class="muted" id="reviewEvidence">Reviews record that predictions were visible. Missed throws require separate source annotation before recall can be measured.</p></div></div></div></section>
+<div class="panel" style="margin-top:12px"><strong id="selectedEvent">Select an event to review</strong><div class="review-controls"><button data-label="throw">✓ Throw</button><button data-label="false_detection">✕ False detection</button><button data-label="uncertain">? Uncertain</button><input id="note" placeholder="Review note" style="flex:1"><input id="reviewer" aria-label="Reviewer" value="user" placeholder="Reviewer name" style="width:140px"><select id="predictionVisible" aria-label="Were predictions visible while reviewing?"><option value="">Prediction visibility: not recorded</option><option value="true">Predictions were visible</option><option value="false">Predictions were hidden</option></select></div><p class="muted" id="reviewEvidence">Prediction visibility is recorded only when you state it. Missed throws require separate source annotation before recall can be measured.</p></div></div></div></section>
 </main></div><div id="message" role="status"></div>
 <script>
 const $=id=>document.getElementById(id);let defaults,asset,current=null,eventRows=[],selectedEvent=null,tab='board',jobs=[],navigationRevision=0;
@@ -170,7 +170,7 @@ function viewer(){
  $('throwTab').hidden=!current.throw_url;$('openViewer').hidden=!url;
  if(url)$('openViewer').href=url;
 }
-function eventList(){$('throwCrossing').hidden=!selectedEvent;const reviews=current.reviews||{};$('events').replaceChildren();for(const e of eventRows){if($('filter').value==='unreviewed'&&reviews[e.event_id])continue;const b=document.createElement('button');b.className='event'+(selectedEvent===e.event_id?' active':'');b.textContent=e.event_id+' · '+formatTime(e.time_s);const small=document.createElement('small');small.textContent='Source crossing';small.textContent+=reviews[e.event_id]?' · reviewed '+reviews[e.event_id].label:'';b.append(small);b.onclick=()=>{selectedEvent=e.event_id;$('selectedEvent').textContent=e.event_id+' · crossing at '+e.time_s.toFixed(1)+' s';$('note').value=reviews[e.event_id]?.note||'';seek(e.time_s);eventList();$('events').querySelector('.event.active')?.focus({preventScroll:true})};$('events').append(b)}}
+function eventList(){$('throwCrossing').hidden=!selectedEvent;const reviews=current.reviews||{};$('events').replaceChildren();for(const e of eventRows){if($('filter').value==='unreviewed'&&reviews[e.event_id])continue;const b=document.createElement('button');b.className='event'+(selectedEvent===e.event_id?' active':'');b.textContent=e.event_id+' · '+formatTime(e.time_s);const small=document.createElement('small');small.textContent='Source crossing';small.textContent+=reviews[e.event_id]?' · reviewed '+reviews[e.event_id].label:'';b.append(small);b.onclick=()=>{selectedEvent=e.event_id;$('selectedEvent').textContent=e.event_id+' · crossing at '+e.time_s.toFixed(1)+' s';$('note').value=reviews[e.event_id]?.note||'';syncPredictionVisible(e.event_id);seek(e.time_s);eventList();$('events').querySelector('.event.active')?.focus({preventScroll:true})};$('events').append(b)}}
 function syncAllViewers(){for(const name of TABS)if(loadedViewer(name))syncViewer(name)}
 function mirrorTimeToInactiveViewers(){
  for(const name of TABS){
@@ -239,14 +239,14 @@ async function openHistory(key){
  for(const r of chain){
   const b=document.createElement('button');b.textContent=r.event+' · '+r.change.replaceAll('_',' ');b.setAttribute('aria-pressed',String(r.key===key));
   b.onclick=()=>{const e=eventRows.find(e=>e.event_id===r.event);if(!e)return;
-   selectedEvent=r.event;$('selectedEvent').textContent=r.event+' · crossing at '+e.time_s.toFixed(1)+' s';$('note').value=current.reviews?.[r.event]?.note||'';
+   selectedEvent=r.event;$('selectedEvent').textContent=r.event+' · crossing at '+e.time_s.toFixed(1)+' s';$('note').value=current.reviews?.[r.event]?.note||'';syncPredictionVisible(r.event);
    seek(e.review_clip_s?.[1]??e.time_s);eventList();openHistory(r.key)};
   $('historyThrows').append(b)
  }
  if(data.stops[last.key]&&data.next_events[last.key]){
   const id=data.next_events[last.key],e=eventRows.find(e=>e.event_id===id);
   if(e){const b=document.createElement('button');b.textContent='Inspect break at '+id;
-   b.onclick=()=>{selectedEvent=id;$('selectedEvent').textContent=id+' · crossing at '+e.time_s.toFixed(1)+' s';$('note').value=current.reviews?.[id]?.note||'';seek(e.time_s);eventList()};
+   b.onclick=()=>{selectedEvent=id;$('selectedEvent').textContent=id+' · crossing at '+e.time_s.toFixed(1)+' s';$('note').value=current.reviews?.[id]?.note||'';syncPredictionVisible(id);seek(e.time_s);eventList()};
    $('historyThrows').append(b)}
  }
 }
@@ -370,7 +370,8 @@ for(const [id,name] of [['throwTab','throw'],['boardTab','board'],['trajectoryTa
  btn.addEventListener('focus',prime);
 }
 $('throwCrossing').onclick=()=>{const e=selectedRow();if(e)seek(e.time_s)};$('filter').onchange=eventList;
-for(const b of document.querySelectorAll('[data-label]'))b.onclick=guard(async()=>{if(!selectedEvent)throw Error('Select an event first');current.reviews=await api('/api/jobs/'+current.id+'/review',{event_id:selectedEvent,label:b.dataset.label,note:$('note').value,reviewer:$('reviewer').value||'user'});paintJob()});
+function syncPredictionVisible(id){const v=current.reviews?.[id]?.prediction_visible;$('predictionVisible').value=v===true?'true':v===false?'false':''}
+for(const b of document.querySelectorAll('[data-label]'))b.onclick=guard(async()=>{if(!selectedEvent)throw Error('Select an event first');const v=$('predictionVisible').value;current.reviews=await api('/api/jobs/'+current.id+'/review',{event_id:selectedEvent,label:b.dataset.label,note:$('note').value,reviewer:$('reviewer').value||'user',prediction_visible:v===''?null:v==='true'});paintJob()});
 $('retry').onclick=guard(async()=>{const j=await api('/api/jobs/'+current.id+'/retry',{});await showJob(j.id)});
 $('rebuild').onclick=guard(async()=>{const j=await api('/api/jobs/'+current.id+'/rebuild',{});await showJob(j.id)});
 $('cancel').onclick=guard(async()=>{await api('/api/jobs/'+current.id+'/cancel',{});message('Cancellation requested; existing outputs will be preserved.')});

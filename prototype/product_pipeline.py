@@ -267,12 +267,26 @@ def finish(spec):
             'scope': 'Detector predictions only; elapsed time excludes their original computation. Tracking, geometry and downstream stages reran.'},
     }
     observation_summary = json.loads((output/'observations/match-observation-summary.json').read_text())
+    frozen_path = output/'observations/frozen-panels.json'
+    if frozen_path.is_file():
+        frozen_report = json.loads(frozen_path.read_text())
+        summary['frozen_panels'] = {
+            'measured_on': 'source file; per-panel ten-second frame change',
+            'baseline_seconds': frozen_report.get('baseline_seconds'),
+            'threshold': frozen_report.get('threshold'),
+            'panels': {panel: {'median_change': data.get('median_change'),
+                               'frozen_intervals': data.get('frozen_intervals')}
+                       for panel, data in (frozen_report.get('panels') or {}).items()},
+            'excluded_from_observations': False,
+        }
     if observation_summary.get('manual_calibration'):
         coverage = observation_summary['calibration_coverage']
         samples = [p for e in aggregate['events'] for s in e['segments'] for p in s.get('geometry_samples', [])]
         missing_samples = sum(p.get('rink_position_m') is None for p in samples)
         incomplete_events = [e['candidate_id'] for e in aggregate['events'] if not e.get('cross_view_links')]
-        gaps = any(v['registered_frames'] < v['frames'] or v['unsupported_stone_points'] for v in coverage.values())
+        gaps = any(v['registered_frames'] < v['frames'] or v['unsupported_stone_points']
+                   or v.get('unregistered_stone_points')
+                   for v in coverage.values())
         summary['calibration'] = {
             'status': ('no_observations' if not any(v['frames'] for v in coverage.values()) else
                        'gaps_present' if gaps else 'registered_observations_available'),

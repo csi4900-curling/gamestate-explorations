@@ -34,3 +34,27 @@ def test_missing_primary_is_preserved_as_empty_candidate():
     e,raw,boards=inputs();e['events'][0]['track_id']=99
     r=assemble(e,raw,boards,[640,360])
     assert len(r['events'])==1 and r['events'][0]['segments'][0]['pixel_points']==[]
+
+
+def test_frozen_panel_row_is_excluded_not_raised():
+    """A frozen panel carries no stones by design; the aggregate must not abort on it."""
+    e,raw,boards=inputs()
+    boards[1]['boards']['left']={'stones':[],
+        'registration':{'status':'panel_frozen','frozen_interval_s':[.05,.15]},
+        'homography_normalized_pixels_to_local_metres':None}
+    r=assemble(e,raw,boards,[640,360])
+    s=r['events'][0]['segments'][0]
+    assert len(s['pixel_points'])==2
+    assert s['frozen_panel_excluded_points']==1
+    assert s['frozen_panel_excluded_interval_s']==[[.05,.15]]
+    assert 'did not change' in s['frozen_panel_excluded_status']
+    assert s['detection_gaps']==[{'after_s':0.0,'before_s':0.3}]
+
+
+def test_a_registered_row_missing_the_stone_still_raises():
+    """Only the frozen exclusion is tolerated: a live board that lacks the stone is a defect."""
+    e,raw,boards=inputs()
+    boards[1]['boards']['left']['stones']=[]
+    with pytest.raises(ValueError,match='no unique matching board observation'):
+        assemble(e,raw,boards,[640,360])
+

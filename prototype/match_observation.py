@@ -54,7 +54,8 @@ class MatchObserver:
         if geometry_mode!='explicit_source_calibration_v1':
             raise ValueError('Explicit source calibration (explicit_source_calibration_v1) is required')
         self.heights=feature_heights(cfg.get('feature_heights_m'))
-        self.calibration_coverage={panel:{'frames':0,'registered_frames':0,'unsupported_stone_points':0} for panel in ('left','right')}
+        self.calibration_coverage={panel:{'frames':0,'registered_frames':0,'unsupported_stone_points':0,
+                                          'unregistered_stone_points':0} for panel in ('left','right')}
         self.calibration_gaps={panel:[] for panel in ('left','right')}
         self.open_calibration_gaps={panel:None for panel in ('left','right')}
         from prototype.rink_calibration import load_bundle
@@ -127,10 +128,12 @@ class MatchObserver:
             coverage['frames'] += 1
             registered = board['homography_normalized_pixels_to_local_metres'] is not None
             coverage['registered_frames'] += int(registered)
-            coverage['unsupported_stone_points'] += sum(
-                1 for s in board['stones']
-                if (s.get('height_correction') or {}).get('status') == 'outside_calibration_support'
-            )
+            for stone in board['stones']:
+                status = (stone.get('height_correction') or {}).get('status')
+                if status == 'outside_calibrated_region':
+                    coverage['unsupported_stone_points'] += 1
+                elif status == 'alignment_unavailable':
+                    coverage['unregistered_stone_points'] += 1
             if not registered:
                 gap = self.open_calibration_gaps[panel]
                 if gap is None or gap['status'] != diag['status']:
@@ -215,10 +218,24 @@ class MatchObserver:
                 support=body_point_support(d,[w,h])
                 if self.provenance.get('manual_calibration') and not support['centre_supported']:
                     raw=q=None;correction={**support,'reason':'Clipped box midpoint is not the complete stone body centre'}
-                elif hasattr(self.geometry,'point_supported') and not self.geometry.point_supported(panel,pixel):
-                    raw=q=None;correction={'status':'outside_calibration_support','reason':'Missing alignment or point outside explicitly supported image region'}
                 else:
-                    raw,q,correction=project_body(target,pixel,region,prior,self.heights)
+                    support_status = None
+                    if hasattr(self.geometry, 'point_support'):
+                        supported, support_status = self.geometry.point_support(panel, pixel)
+                    elif hasattr(self.geometry, 'point_supported'):
+                        supported = self.geometry.point_supported(panel, pixel)
+                    else:
+                        supported = True
+                    if not supported:
+                        raw = q = None
+                        correction = {
+                            'status': support_status or 'outside_calibration_support',
+                            'reason': ('No accepted image alignment for this panel and frame'
+                                       if support_status == 'alignment_unavailable'
+                                       else 'Point outside the explicitly supported image region'),
+                        }
+                    else:
+                        raw,q,correction=project_body(target,pixel,region,prior,self.heights)
                 stones.append({**d,'tracker_id':track_by_det.get(detection_index),
                     'body_point_support':support,
                     'physical_identity':None,'team':None,

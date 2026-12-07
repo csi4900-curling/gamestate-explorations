@@ -31,6 +31,7 @@ def assemble(events, observations, boards, source_size, *, camera_roles=None):
         raise ValueError('Invalid configured camera roles')
     wanted = {e['track_id'] for e in events['events']}
     samples = {k: [] for k in wanted}
+    frozen_excluded = {k: [] for k in wanted}
     for raw, state in zip_longest(observations, boards):
         if raw is None or state is None or raw['frame_index'] != state['frame_index'] or raw['time_s'] != state['time_s']:
             raise ValueError('Detector/board streams do not share source frames')
@@ -40,7 +41,16 @@ def assemble(events, observations, boards, source_size, *, camera_roles=None):
                 continue
             panel = 'left' if obs['point_normalized'][0] < .5 else 'right'
             board = state['boards'][panel]
+            registration = board.get('registration') or {}
             matching = [s for s in board['stones'] if s['tracker_id'] == key and s['pixel'] == obs['pixel']]
+            if not matching and registration.get('status') == 'panel_frozen':
+                # The observation stage writes no stones for a frozen panel: the picture is not
+                # updating, so the frame carries no location for the stone to join against.
+                # Exclude the point and keep the exclusion visible on the segment instead of
+                # aborting an aggregate that spans the whole match.
+                frozen_excluded[key].append({'time_s': raw['time_s'], 'panel': panel,
+                                             'frozen_interval_s': registration.get('frozen_interval_s')})
+                continue
             if len(matching) != 1:
                 raise ValueError('Tracker observation has no unique matching board observation')
             stone = matching[0]
@@ -54,6 +64,15 @@ def assemble(events, observations, boards, source_size, *, camera_roles=None):
         foreign = sum(s['panel'] != panel for s in samples[e['track_id']])
         segment = make_segment(e['id'] + ':primary', e['track_id'], panel, points, foreign, roles,
                                events['sample_step_frames'], sample_step_s)
+        excluded = [f for f in frozen_excluded[e['track_id']] if f['panel'] == panel]
+        if excluded:
+            intervals = sorted({tuple(f['frozen_interval_s']) for f in excluded if f['frozen_interval_s']})
+            segment['frozen_panel_excluded_points'] = len(excluded)
+            segment['frozen_panel_excluded_interval_s'] = [list(iv) for iv in intervals]
+            segment['frozen_panel_excluded_status'] = (
+                'Source panel picture did not change across these intervals; no stone position '
+                'is observable there, so the points are excluded rather than bridged'
+            )
         pixel_points = segment['pixel_points']
         result.append({'candidate_id': e['id'], 'event_prediction': {**e, 'observed_track_points': pixel_points},
                        'segments': [segment], 'cross_view_links': [],

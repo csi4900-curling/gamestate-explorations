@@ -21,6 +21,14 @@ from prototype.directional_handoff import (
     resolve_short_receiving_approaches,
 )
 
+# One crossing is observed twice: the image-space event line is static and uses the raw box
+# centre, while the calibrated engine follows the per-frame registration and a height-adjusted
+# position. A stone that is slow near the hog line crosses the two a few seconds apart, so the
+# same-panel, same-tracker observations of one crossing are not simultaneous. Across every
+# saved run the offset is at most 10 s, while the only genuinely different crossing of a
+# reused tracker ID was 536 s away and the band between the two is empty.
+SAME_CROSSING_TOLERANCE_S = 15.0
+
 
 def _cached_camera_prior(H_np, region, cache_key, camera_cache):
     if cache_key in camera_cache:
@@ -215,7 +223,8 @@ def retain_camera_crossings(crossings, events, hypotheses, output_events):
     result=[]
     for crossing in crossings:
         primary=[e['id'] for e in events if e['track_id']==crossing['track_id'] and
-                 ('left' if e['crossing_point_normalized'][0]<.5 else 'right')==crossing['panel']]
+                 ('left' if e['crossing_point_normalized'][0]<.5 else 'right')==crossing['panel']
+                 and abs(e['crossing_time_s']-crossing['crossing_time_s'])<=SAME_CROSSING_TOLERANCE_S]
         candidates=[key for key,h in hypotheses.items() if any(c['id']==crossing['id'] for c in h['candidates'])]
         linked=[e['candidate_id'] for e in output_events if e.get('cross_view_links') and
                 e['candidate_id'] in candidates and
@@ -245,7 +254,7 @@ def camera_fragment_events(crossings, by_id):
     return fragments
 
 
-def promote_calibrated_receiving_crossings(primary_events, roles, metric, width, height, *, min_flight_s=3.0, max_flight_s=30.0):
+def promote_calibrated_receiving_crossings(primary_events, roles, metric, width, height, *, min_flight_s=3.0, max_flight_s=35.0):
     """Promote calibrated receiving hog crossings missed by a single-panel pixel event line.
 
     A single manual pixel line on one panel can miss an entire throwing direction
@@ -261,8 +270,10 @@ def promote_calibrated_receiving_crossings(primary_events, roles, metric, width,
     rec_crossings = [mc for mc in metric if mc.get('role') == 'receiving']
     claimed = set()
 
-    # Rule 1: already represented on the same panel (same track_id, or same-panel
-    # receiving crossing within 2.0 s across a brief pixel-vs-metric offset).
+    # Rule 1: already represented on the same panel. The same tracker ID marks the same
+    # crossing when the two engines saw it within SAME_CROSSING_TOLERANCE_S of each other;
+    # beyond that the tracker ID has been reused and the crossing belongs to a different
+    # stone. A different tracker on the same panel only counts within 2.0 s.
     for mc in rec_crossings:
         for e in ordered_primary:
             ep = updated_roles.get(e['id'], {}).get('panel') or (
@@ -270,14 +281,16 @@ def promote_calibrated_receiving_crossings(primary_events, roles, metric, width,
             )
             if ep != mc['panel']:
                 continue
-            if (e['track_id'] == mc['track_id'] or
-                    (updated_roles.get(e['id'], {}).get('role') == 'receiving' and
-                     abs(e['crossing_time_s'] - mc['crossing_time_s']) <= 2.0)):
+            offset_s = abs(e['crossing_time_s'] - mc['crossing_time_s'])
+            if ((e['track_id'] == mc['track_id'] and offset_s <= SAME_CROSSING_TOLERANCE_S) or
+                    (updated_roles.get(e['id'], {}).get('role') == 'receiving' and offset_s <= 2.0)):
                 claimed.add(mc['id'])
                 break
 
     # Rule 2: already represented by a primary departure on the opposite panel
-    # within physical stone flight time [min_flight_s, max_flight_s].
+    # within physical stone flight time [min_flight_s, max_flight_s]. The bound matches the
+    # association window in directional_handoff.hypotheses, so a throw whose flight falls
+    # inside it can never become a departure event and a promoted receiving event at once.
     for e in ordered_primary:
         role_info = updated_roles.get(e['id'], {})
         if role_info.get('role') != 'departure' or role_info.get('panel') not in ('left', 'right'):
@@ -310,6 +323,58 @@ def promote_calibrated_receiving_crossings(primary_events, roles, metric, width,
         promoted.append(pe)
         updated_roles[pid] = {
             'role': 'receiving',
+            'panel': mc['panel'],
+            'status': 'calibrated_metric_hog_crossing',
+            'hog_y_m': mc['hog_y_m'],
+        }
+    return promoted, updated_roles
+
+
+def promote_unclaimed_departure_crossings(events, roles, crossings, width, height, *,
+                                          min_flight_s=3.0, max_flight_s=35.0):
+    """Promote calibrated departure hog crossings that no receiving event explains.
+
+    The image-space event line exists on one panel only, so a delivery that departs from
+    the other panel can never be a primary event and its departure observation is left
+    without a throw. Promoting those departures keeps event coverage symmetric across
+    panels instead of depending on that single line. A departure whose opposite-panel
+    receiving event already exists stays a counterpart candidate, so one throw never
+    becomes two events.
+    """
+    updated_roles = dict(roles)
+
+    def event_panel(event):
+        return updated_roles.get(event['id'], {}).get('panel') or (
+            'left' if event['crossing_point_normalized'][0] < 0.5 else 'right')
+
+    receiving = [e for e in events if updated_roles.get(e['id'], {}).get('role') == 'receiving']
+    promoted = []
+    for mc in sorted((c for c in crossings if c.get('role') == 'departure'),
+                     key=lambda c: c['crossing_time_s']):
+        if any(e['track_id'] == mc['track_id'] and event_panel(e) == mc['panel'] and
+               abs(e['crossing_time_s'] - mc['crossing_time_s']) <= SAME_CROSSING_TOLERANCE_S
+               for e in events):
+            continue  # already the primary observation of an event
+        if any(event_panel(e) != mc['panel'] and
+               min_flight_s <= e['crossing_time_s'] - mc['crossing_time_s'] <= max_flight_s
+               for e in receiving):
+            continue  # an opposite-panel receiving event already covers this throw
+        pid = f'D{len(promoted) + 1:05d}'
+        a, b = mc['observations']
+        span = b['time_s'] - a['time_s']
+        frac = (mc['crossing_time_s'] - a['time_s']) / span if span > 0 else 0.0
+        px = [a['pixel'][i] + frac * (b['pixel'][i] - a['pixel'][i]) for i in range(2)]
+        promoted.append({
+            **mc,
+            'id': pid,
+            'metric_crossing_id': mc['id'],
+            'metric_crossing_point_normalized': mc['crossing_point_normalized'],
+            'crossing_point_normalized': [px[0] / width, px[1] / height],
+            'source': 'calibrated_metric_hog_crossing',
+            'physical_identity_verified': False,
+        })
+        updated_roles[pid] = {
+            'role': 'departure',
             'panel': mc['panel'],
             'status': 'calibrated_metric_hog_crossing',
             'hog_y_m': mc['hog_y_m'],
@@ -381,7 +446,11 @@ def build(video, run_dir, output, *, hog_y_by_panel, track_colours=None):
     promoted, roles = promote_calibrated_receiving_crossings(
         active_primary, roles, metric, width, height
     )
-    working_events = sorted(active_primary + promoted, key=lambda e: e['crossing_time_s'])
+    departure_promoted, roles = promote_unclaimed_departure_crossings(
+        active_primary + promoted, roles, metric, width, height
+    )
+    working_events = sorted(active_primary + promoted + departure_promoted,
+                            key=lambda e: e['crossing_time_s'])
     handoffs=hypotheses(working_events,roles,metric,events['source_interval_s'])
     colour_tracks=None
     if track_colours is not None:

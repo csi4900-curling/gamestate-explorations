@@ -89,7 +89,7 @@ def histories(effects, frames, radius, step, fps):
         for c in active:
             board = row['boards'][c['panel']]
             reg_status = (board.get('registration') or {}).get('status')
-            if t < c['arrival'] and reg_status == 'geometry_skipped_inactive_interval':
+            if t < c['arrival'] and reg_status in ('geometry_skipped_inactive_interval', 'panel_frozen'):
                 if c['last_frame'] is not None and row['frame_index'] - c['last_frame'] != step:
                     stops[c['key']] = f'Gap in sampled video at {t:.1f} s'
                 c['last_frame'] = row['frame_index']

@@ -35,17 +35,20 @@ def test_multiple_candidates_and_unknown_roles_are_retained():
 
 def test_unmatched_and_ambiguous_receiving_observations_are_not_dropped():
     from prototype.directional_event_aggregate import retain_camera_crossings
-    events=[{'id':'departure','track_id':1,'crossing_point_normalized':[.25,.2]}]
-    crossings=[{'id':'out','panel':'left','role':'departure','track_id':1},
-               {'id':'incoming-A','panel':'right','role':'receiving','track_id':2},
-               {'id':'incoming-B','panel':'right','role':'receiving','track_id':3},
-               {'id':'unmatched','panel':'right','role':'receiving','track_id':4}]
+    events=[{'id':'departure','track_id':1,'crossing_time_s':10.0,'crossing_point_normalized':[.25,.2]}]
+    crossings=[{'id':'out','panel':'left','role':'departure','track_id':1,'crossing_time_s':10.1},
+               {'id':'incoming-A','panel':'right','role':'receiving','track_id':2,'crossing_time_s':22.0},
+               {'id':'incoming-B','panel':'right','role':'receiving','track_id':3,'crossing_time_s':23.0},
+               {'id':'unmatched','panel':'right','role':'receiving','track_id':4,'crossing_time_s':40.0},
+               {'id':'reused-id-later','panel':'left','role':'receiving','track_id':1,'crossing_time_s':510.0}]
     h={'departure':{'candidates':crossings[1:3]}}
     r=retain_camera_crossings(crossings,events,h,[{'candidate_id':'departure','cross_view_links':[]}])
-    assert len(r)==4
+    assert len(r)==5
     assert r[0]['association_status']=='primary_track_observation'
     assert all(x['association_status']=='unresolved_or_ambiguous' for x in r[1:])
     assert r[1]['candidate_event_ids']==['departure'] and r[3]['candidate_event_ids']==[]
+    # A tracker ID reused 500 s later must not inherit the earlier event's association.
+    assert r[4]['primary_track_event_ids']==[]
     assert all(not x['physical_delivery_verified'] for x in r)
 
 

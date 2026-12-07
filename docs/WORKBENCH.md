@@ -93,6 +93,17 @@ Each local `workbench-data/jobs/<job-id>/` includes `spec.json`, `job.json`,
 `code/`, per-run configuration files, `stages.json`, stage logs, observations,
 `track-colours.json`, and `result/`.
 
+- **Browser playback copy:** recordings are fragmented MP4s. Chromium jumps straight to
+  a seek target, but Firefox reads forward from its current position through the whole
+  file, so jumping in a multi-gigabyte recording never appears to finish. The first
+  `/media/<video-id>` request therefore creates
+  `workbench-data/playback/<video-id>-faststart.mp4`, a stream copy with the index at the
+  front (no re-encode, identical frames and timestamps), and serves that to the viewers.
+  It is created once per recording (about 20 s for a 2.4 GB file) and costs roughly the
+  size of the recording in disk space; delete the file to have it rebuilt on the next
+  playback request. Analysis stages always read the original recording, so no run input
+  or hash changes.
+
 - **Detector-scan selection in a new analysis:** reuses a verified complete scan
   for the exact interval, or an interrupted scan's committed prefix on the same
   starting frame and sampling grid. Remaining detections are computed afresh;

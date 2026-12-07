@@ -28,6 +28,39 @@ ROOT = Path(__file__).resolve().parents[1]
 WEB = Path(__file__).with_name("workbench.html")
 
 
+MEDIA_SUFFIXES = {".mp4", ".webm", ".mov", ".mkv"}
+
+
+def fragmented_mp4(path):
+    """True when media is stored in ``moof`` fragments instead of ``moov`` sample tables.
+
+    Firefox seeks a fragmented MP4 by reading forward from its current position, so a
+    multi-gigabyte recording appears to buffer forever after a jump. Chromium jumps
+    directly, which is why the same file seeks in one browser and not the other.
+    """
+    path = Path(path)
+    size = path.stat().st_size
+    with path.open("rb") as stream:
+        offset = 0
+        while offset < size:
+            stream.seek(offset)
+            header = stream.read(16)
+            if len(header) < 8:
+                return False
+            box = int.from_bytes(header[:4], "big")
+            kind = header[4:8]
+            if box == 1:
+                box = int.from_bytes(header[8:16], "big")
+            elif box == 0:
+                box = size - offset
+            if kind == b"moof":
+                return True
+            if box < 8:
+                return False
+            offset += box
+    return False
+
+
 class VideoHandler(SimpleHTTPRequestHandler):
     """Minimal JSON + byte-range handler so large local videos seek cleanly in the browser."""
 
@@ -39,44 +72,53 @@ class VideoHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    def end_headers(self):
+        if getattr(self, "_advertise_ranges", False):
+            self.send_header("Accept-Ranges", "bytes")
+            self._advertise_ranges = False
+        super().end_headers()
+
     def send_head(self):
         self._range = None
+        self._advertise_ranges = False
         path = Path(self.translate_path(self.path))
         value = self.headers.get("Range")
-        if value and path.is_file() and path.suffix.lower() in {".mp4", ".webm", ".mov", ".mkv"}:
-            size = path.stat().st_size
+        if not (path.is_file() and path.suffix.lower() in MEDIA_SUFFIXES):
+            return super().send_head()
+        self._advertise_ranges = True
+        if not value:
+            return super().send_head()
+        size = path.stat().st_size
 
-            def unsatisfiable():
-                self.send_response(416)
-                self.send_header("Content-Range", f"bytes */{size}")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-
-            m = re.fullmatch(r"bytes=(\d*)-(\d*)", value)
-            if not m or not any(m.groups()):
-                unsatisfiable()
-                return None
-            a, b = m.groups()
-            if a:
-                start = int(a)
-                end = min(int(b), size - 1) if b else size - 1
-            else:
-                start = max(0, size - int(b))
-                end = size - 1
-            if start >= size or start > end:
-                unsatisfiable()
-                return None
-            f = path.open("rb")
-            f.seek(start)
-            self._range = end - start + 1
-            self.send_response(206)
-            self.send_header("Content-Type", self.guess_type(str(path)))
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-            self.send_header("Content-Length", str(self._range))
+        def unsatisfiable():
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Content-Length", "0")
             self.end_headers()
-            return f
-        return super().send_head()
+
+        m = re.fullmatch(r"bytes=(\d*)-(\d*)", value)
+        if not m or not any(m.groups()):
+            unsatisfiable()
+            return None
+        a, b = m.groups()
+        if a:
+            start = int(a)
+            end = min(int(b), size - 1) if b else size - 1
+        else:
+            start = max(0, size - int(b))
+            end = size - 1
+        if start >= size or start > end:
+            unsatisfiable()
+            return None
+        f = path.open("rb")
+        f.seek(start)
+        self._range = end - start + 1
+        self.send_response(206)
+        self.send_header("Content-Type", self.guess_type(str(path)))
+        self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Content-Length", str(self._range))
+        self.end_headers()
+        return f
 
     def copyfile(self, source, outputfile):
         try:
@@ -187,6 +229,7 @@ class Workbench:
         self.history_cache = {}
         self.runtime_failures = {}
         self.external_jobs = {self.identifier(job) for job in external_jobs}
+        self.playback_lock = threading.Lock()
         for p in (self.data / "jobs").glob("*/job.json"):
             row = json.loads(p.read_text())
             if row["state"] in ["running", "queued"] and row["id"] not in self.external_jobs:
@@ -217,6 +260,41 @@ class Workbench:
         return json.loads(
             (self.data / "videos" / (self.identifier(identifier) + ".json")).read_text()
         )
+
+    def playback_path(self, video):
+        """Browser playback copy; the analysis always reads the original recording.
+
+        Recordings are fragmented MP4s. Chromium jumps straight to a seek target, but
+        Firefox reads forward from the current position through the whole file, so a jump
+        in a multi-gigabyte recording never appears to finish. A stream copy with the index
+        at the front (no re-encode, identical frames and timestamps) lets both browsers
+        seek immediately. The copy is created once per recording and reused.
+        """
+        source = Path(video["path"])
+        try:
+            if not fragmented_mp4(source):
+                return source
+        except OSError:
+            return source
+        cached = self.data / "playback" / (video["id"] + "-faststart.mp4")
+        if cached.is_file() and cached.stat().st_mtime >= source.stat().st_mtime:
+            return cached
+        with self.playback_lock:
+            if cached.is_file() and cached.stat().st_mtime >= source.stat().st_mtime:
+                return cached
+            cached.parent.mkdir(exist_ok=True)
+            partial = cached.with_name(cached.stem + ".partial.mp4")
+            try:
+                subprocess.run(
+                    ["ffmpeg", "-v", "error", "-y", "-i", str(source), "-map", "0",
+                     "-c", "copy", "-movflags", "+faststart", str(partial)],
+                    check=True,
+                )
+                partial.replace(cached)
+            except (OSError, subprocess.CalledProcessError):
+                partial.unlink(missing_ok=True)
+                return source
+        return cached
 
     def job(self, identifier):
         result = json.loads(
@@ -986,14 +1064,21 @@ class Workbench:
                 if code:
                     raise RuntimeError(name + " failed; see " + name + ".log")
             summary = json.loads((output / "result/summary.json").read_text())
+            frozen_panels = summary.get("frozen_panels") or {}
+            frozen_intervals = sum(len(panel.get("frozen_intervals") or [])
+                                   for panel in (frozen_panels.get("panels") or {}).values())
+            findings = []
+            if summary.get("calibration", {}).get("status") == "gaps_present":
+                findings.append("calibration gaps")
+            if summary.get("trajectory_status") == "incomplete":
+                findings.append("metric trajectories are incomplete")
+            if frozen_intervals:
+                findings.append(f"{frozen_intervals} static camera-panel interval(s) flagged (diagnostic only)")
             self.update(
                 identifier,
                 state="done",
                 stage=None,
-                message=("Processing finished: calibration gaps; metric trajectories are incomplete"
-                         if summary.get('calibration', {}).get('status') == 'gaps_present'
-                         else "Processing finished: camera associations need review"
-                         if summary.get('trajectory_status') == 'incomplete'
+                message=("Processing finished: " + "; ".join(findings) if findings
                          else "Processing finished; accuracy and identity require review"),
                 stages=record,
                 wall_s=time.time() - started,
@@ -1172,11 +1257,16 @@ class Workbench:
             raise ValueError("Choose a review label")
         with self.lock:
             rows = self.reviews(identifier)
+            visible = request.get("prediction_visible")
+            if visible is not None and not isinstance(visible, bool):
+                raise ValueError("prediction_visible must be true, false or absent")
             rows[request["event_id"]] = {
                 "label": request["label"],
                 "note": str(request.get("note", "")),
                 "reviewer": str(request.get("reviewer", "user")),
-                "prediction_visible": True,
+                # Recorded only when the reviewer states it. The application cannot know
+                # whether predictions were on screen, so it must not assert it.
+                "prediction_visible": visible,
                 "independent_ground_truth": False,
                 "reviewed_at": time.time(),
             }
@@ -1262,7 +1352,7 @@ class Handler(VideoHandler):
         path = unquote(urlsplit(path).path)
         if path.startswith("/media/"):
             try:
-                return self.app.video(path.split("/")[2])["path"]
+                return str(self.app.playback_path(self.app.video(path.split("/")[2])))
             except (ValueError, FileNotFoundError):
                 return str(self.app.data / "missing")
         if path.startswith("/files/"):

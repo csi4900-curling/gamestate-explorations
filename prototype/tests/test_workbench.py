@@ -91,11 +91,26 @@ def test_import_is_read_only_and_reviews_never_become_full_match_accuracy(app):
     assert report["review_summary"]["precision_on_reviewed_decidable_candidates"] == 1
     assert report["review_summary"]["recall"] is None
     assert report["physical_revolutions"] is None
-    assert report["candidate_reviews"]["A"]["prediction_visible"]
+    # The application cannot know whether predictions were on screen, so an unstated answer
+    # stays unknown instead of being asserted.
+    assert report["candidate_reviews"]["A"]["prediction_visible"] is None
     assert not report["candidate_reviews"]["A"]["independent_ground_truth"]
+    app.review(job["id"], {"event_id": "A", "label": "throw", "reviewer": "human",
+                           "prediction_visible": False})
+    assert app.report(job["id"])["candidate_reviews"]["A"]["prediction_visible"] is False
+    app.review(job["id"], {"event_id": "A", "label": "throw", "reviewer": "human",
+                           "prediction_visible": True})
+    assert app.report(job["id"])["candidate_reviews"]["A"]["prediction_visible"] is True
     assert digest(app.root / "previous/states.json") == before
     again = app.import_result(app.root / "previous", app.root / "video.mp4")
     assert again["id"] == job["id"]
+
+
+def test_review_rejects_a_non_boolean_prediction_visibility(app):
+    job = imported(app)
+    with pytest.raises(ValueError):
+        app.review(job["id"], {"event_id": "A", "label": "throw",
+                               "prediction_visible": "yes"})
 
 
 def test_viewer_revision_changes_without_changing_observations_or_import_identity(app):
@@ -397,3 +412,44 @@ def test_sidebar_job_list_matches_full_job_rows_and_tracks_updates(app):
         assert row[key] == full[key]
     app.update(identifier, state="failed", message="changed")
     assert app.job_list()[0]["state"] == "failed"
+
+
+def test_fragmented_detection_and_playback_fallback(app):
+    from prototype.workbench import fragmented_mp4
+
+    plain = app.root / "video.mp4"
+    assert fragmented_mp4(plain) is False
+
+    def box(kind, payload=b""):
+        return (len(payload) + 8).to_bytes(4, "big") + kind + payload
+
+    synthetic = app.root / "synthetic-fragmented.mp4"
+    synthetic.write_bytes(
+        box(b"ftyp", b"isom" + bytes(12)) + box(b"moov", bytes(16))
+        + box(b"moof", bytes(16)) + box(b"mdat", bytes(32))
+    )
+    assert fragmented_mp4(synthetic) is True
+    # A recording that already carries its index at the front is served unchanged.
+    assert app.playback_path({"id": "a" * 12, "path": str(plain)}) == plain
+
+
+def test_fragmented_recording_gets_a_reused_faststart_playback_copy(app):
+    import shutil
+    import subprocess
+    from prototype.workbench import fragmented_mp4
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg is required to build a fragmented fixture")
+    source = app.root / "video.mp4"
+    fragmented = app.root / "fragmented.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-i", str(source), "-c", "copy",
+         "-movflags", "frag_keyframe+empty_moov+default_base_moof", str(fragmented)],
+        check=True,
+    )
+    assert fragmented_mp4(fragmented) is True
+    record = {"id": "b" * 12, "path": str(fragmented)}
+    copy_path = app.playback_path(record)
+    assert copy_path != fragmented and copy_path.is_file()
+    assert fragmented_mp4(copy_path) is False
+    assert app.playback_path(record) == copy_path
