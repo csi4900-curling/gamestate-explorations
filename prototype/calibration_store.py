@@ -87,7 +87,10 @@ class CalibrationStore:
             if frame['source_sha256'] != video['source_sha256'] or digest(frame['image_path']) != frame['image_sha256']:
                 raise ValueError('Calibration frame is changed or belongs to another recording')
             try:
-                if 'template_parameters' in spec:
+                if 'direct_handles' in spec:
+                    from prototype.rink_template import direct_homography_panel
+                    fitted=direct_homography_panel(spec['direct_handles'],panel)
+                elif 'template_parameters' in spec:
                     from prototype.rink_template import template_panel
                     fitted=template_panel(spec['template_parameters'],panel)
                 else:

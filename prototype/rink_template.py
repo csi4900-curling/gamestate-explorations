@@ -11,7 +11,7 @@ from scipy.optimize import least_squares,minimize
 from prototype.rink_calibration import POLICY, _overlay, evidence_digest, project
 
 LIMITS={'camera_x_m':(-30.,30.),'distance_m':(2.,150.),'height_m':(.5,30.),
-        'focal_px':(200.,50000.),'yaw_deg':(-45.,45.),'pitch_deg':(-45.,45.),'roll_deg':(-60.,60.)}
+        'focal_px':(200.,50000.),'yaw_deg':(-45.,45.),'pitch_deg':(-45.,45.),'roll_deg':(-180.,180.)}
 
 
 def _controls(parameters,panel):
@@ -167,3 +167,150 @@ def edit_hog_handle(parameters,panel,target_native_px,maximum_house_drift_px,hou
             'actual_hog_movement_px':movement,'target_reached':best_metrics[2]<=1.,
             'accepted':movement>1e-7,'optimizer_converged':bool(result.success),
             'scope':'Operator template editing constraints in image pixels; not independent physical accuracy.'}
+
+
+DIRECT_HANDLE_KEYS = ('left', 'right', 'play', 'behind', 'hog')
+
+
+def _direct_world(panel):
+    sign = -1.0 if panel == 'left' else 1.0
+    return {
+        'left': (-1.829, 0.0),
+        'right': (1.829, 0.0),
+        'play': (0.0, sign * 1.829),
+        'behind': (0.0, -sign * 1.829),
+        'hog': (0.0, sign * 6.401),
+    }
+
+
+def direct_homography_panel(handles, panel):
+    """Fit a physical pinhole camera directly from 4 outer-ring handles + hog-line centre.
+
+    Handles are ``{'left', 'right', 'play', 'behind', 'hog'}`` in canonical 1920x1080 image
+    pixels. Unlike the bounded end-on template controls, this places no restriction on
+    camera side of house, distance, height, or rotation angle.
+    """
+    if panel not in ('left', 'right'):
+        raise ValueError('Unknown camera panel')
+    if not isinstance(handles, dict) or set(handles) != set(DIRECT_HANDLE_KEYS):
+        raise ValueError('Supply the five direct handles: left, right, play, behind, hog')
+    cleaned = {}
+    for key in DIRECT_HANDLE_KEYS:
+        pt = handles[key]
+        if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+            raise ValueError('Invalid direct handle coordinate: ' + key)
+        x, y = float(pt[0]), float(pt[1])
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise ValueError('Non-finite direct handle coordinate: ' + key)
+        cleaned[key] = [x, y]
+
+    world_map = _direct_world(panel)
+    world_xy = np.array([world_map[k] for k in DIRECT_HANDLE_KEYS], float)
+    px_xy = np.array([cleaned[k] for k in DIRECT_HANDLE_KEYS], float)
+
+    G, _ = cv2.findHomography(world_xy, px_xy, 0)
+    if G is None or not np.isfinite(G).all() or abs(np.linalg.det(G)) < 1e-12:
+        raise ValueError('Direct handles are degenerate; separate the four ring edges and hog point')
+
+    cx = 480.0 if panel == 'left' else 1440.0
+    cy = 540.0
+
+    def camera_from_vec(v):
+        focal = math.exp(v[6])
+        K = np.array([[focal, 0.0, cx], [0.0, focal, cy], [0.0, 0.0, 1.0]])
+        R = cv2.Rodrigues(v[:3])[0]
+        t = v[3:6]
+        P = K @ np.column_stack([R, t])
+        plane = P[:, [0, 1, 3]]
+        return P, K, R, t, plane
+
+    def residual(v):
+        try:
+            _, _, _, _, plane = camera_from_vec(v)
+            q = np.c_[world_xy, np.ones(len(world_xy))] @ plane.T
+            if np.min(q[:, 2]) <= 1e-4:
+                return np.full(len(world_xy) * 2, 1e4)
+            pred = q[:, :2] / q[:, 2:3]
+            return (pred - px_xy).ravel()
+        except (ValueError, np.linalg.LinAlgError):
+            return np.full(len(world_xy) * 2, 1e4)
+
+    solutions = []
+    lo = np.array([-np.inf] * 6 + [math.log(100.0)])
+    hi = np.array([np.inf] * 6 + [math.log(200000.0)])
+    for sgn in (1.0, -1.0):
+        Gs = G * sgn
+        for focal in (800.0, 2000.0, 5000.0):
+            K = np.array([[focal, 0.0, cx], [0.0, focal, cy], [0.0, 0.0, 1.0]])
+            B = np.linalg.inv(K) @ Gs
+            denom = np.linalg.norm(B[:, 0]) + np.linalg.norm(B[:, 1])
+            if denom < 1e-12:
+                continue
+            scale = 2.0 / denom
+            r1, r2, t = B[:, 0] * scale, B[:, 1] * scale, B[:, 2] * scale
+            if t[2] <= 0.0:
+                continue
+            R = np.column_stack([r1, r2, np.cross(r1, r2)])
+            U, _, Vt = np.linalg.svd(R)
+            R = U @ np.diag([1.0, 1.0, np.linalg.det(U @ Vt)]) @ Vt
+            v0 = np.r_[cv2.Rodrigues(R)[0].ravel(), t, math.log(focal)]
+            opt = least_squares(residual, v0, x_scale='jac', bounds=(lo, hi), max_nfev=800)
+            if opt.success and np.isfinite(opt.fun).all():
+                solutions.append(opt)
+
+    if not solutions:
+        raise ValueError('Could not fit a physical camera to these five handles')
+    best = min(solutions, key=lambda s: float(s.fun @ s.fun))
+    P, K, R, t, plane = camera_from_vec(best.x)
+    if abs(np.linalg.det(plane)) < 1e-8:
+        raise ValueError('Fitted camera plane is degenerate')
+    H = np.linalg.inv(plane)
+    C = (-R.T @ t)
+    tee = project(plane, [[0.0, 0.0]])[0]
+    if not cx - 480 <= tee[0] <= cx + 480 or not 0 <= tee[1] <= 1080:
+        raise ValueError('Place the house centre inside this camera image')
+    sign = -1 if panel == 'left' else 1
+    extent = np.array([[-1.829, -1.829], [1.829, -1.829], [-1.829, 1.829], [1.829, 1.829], [0., sign * 6.401]])
+    if np.min(np.c_[extent, np.ones(len(extent))] @ plane[2]) <= 0:
+        raise ValueError('The visible house and hog line must be in front of the camera')
+
+    result = {
+        'panel': panel,
+        'status': 'checks_passed',
+        'reasons': [],
+        'calibration_origin': 'Operator-positioned 4-point ring + hog direct homography; visual alignment only',
+        'calibration_method': 'operator_template_alignment_v1',
+        'direct_handles': cleaned,
+        'template_dimensions_m': {'ring_radii': [1.829, 1.219, .610], 'tee_to_hog': 6.401},
+        'H_normalized_source_to_local_m': (H @ np.diag([3., 3., 1.])).tolist(),
+        'fit_points': [],
+        'check_points': [],
+        'parallel_lines': [],
+        'projection_scope': 'operator_template_alignment',
+        'image_hull_normalized': [],
+        'checks': [],
+        'maximum_check_error_m': None,
+        'maximum_check_reprojection_px_at_1080p': None,
+        'check_status': 'operator_visual_alignment_only',
+        'absolute_accuracy_verified': False,
+        'policy': {
+            'version': POLICY['version'],
+            'method': 'operator_template_alignment_v1',
+            'gate_status': 'Finite physical camera fitted from operator 4-point ring + hog handles. Visual alignment only; no independent landmark residual or metric accuracy bound.',
+            'extrapolation': 'The physical camera defines projection outside the house. Its accuracy there depends on the operator alignment; no independent extrapolation error bound is measured.',
+        },
+        'overlay_lines_normalized': _overlay(H, panel),
+        'camera_model': {
+            'type': 'operator_positioned_pinhole_template_v1',
+            'projection_xyz_up_to_normalized_source': (np.diag([1 / 3., 1 / 3., 1.]) @ P).tolist(),
+            'focal_native_px': float(K[0, 0]),
+            'principal_point_native_px': [cx, cy],
+            'camera_centre_m': C.tolist(),
+            'orthogonality_residual': float(abs(R[0] @ R[1])),
+            'assumptions': 'Panel-centred principal point, square pixels, zero skew, no lens distortion. Unconstrained camera pose fitted from operator 4-point ring + hog handles.',
+            'fit_uses': 'Operator placement of the four outer-ring handles and hog-line centre. No independent check points or trajectory fitting.',
+            'independent_physical_accuracy_verified': False,
+        },
+    }
+    result['evidence_sha256'] = evidence_digest(result)
+    return result

@@ -1,7 +1,7 @@
 import copy
 import numpy as np
 import pytest
-from prototype.rink_template import template_panel
+from prototype.rink_template import template_panel, direct_homography_panel
 from prototype.rink_calibration import project, verify_sealed_panel
 from prototype.tests.test_calibration_store import confirm
 from prototype.tests.test_workbench import app
@@ -50,3 +50,21 @@ def test_template_actual_store_preview_confirm_snapshot_and_load(app):
     path=app.calibrations.snapshot([saved],folder,video['source_sha256'],[0,1])
     bundle=load_bundle(path)
     assert all(p['calibration_method']=='operator_template_alignment_v1' and p['checks']==[] for p in bundle['calibrations'][0]['panels'].values())
+
+
+def test_direct_homography_panel_handles_oblique_camera_and_verifies():
+    handles = {
+        'left': [1390.0, 740.0],
+        'right': [1918.0, 795.0],
+        'play': [1715.0, 650.0],
+        'behind': [1545.0, 910.0],
+        'hog': [1870.0, 445.0],
+    }
+    rec = direct_homography_panel(handles, 'right')
+    assert verify_sealed_panel(rec)
+    assert rec['direct_handles'] == handles
+    assert rec['camera_model']['camera_centre_m'][1] < 0
+    changed = copy.deepcopy(rec)
+    changed['direct_handles']['hog'][0] += 10.0
+    with pytest.raises(ValueError, match='evidence changed'):
+        verify_sealed_panel(changed)

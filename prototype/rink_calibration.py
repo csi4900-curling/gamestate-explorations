@@ -32,7 +32,7 @@ def evidence_digest(record):
             'parallel_lines', 'projection_scope', 'image_hull_normalized', 'checks', 'policy')
     payload = {key: record[key] for key in keys}
     if 'camera_model' in record:payload['camera_model']=record['camera_model']
-    for key in ('calibration_method','template_parameters','template_dimensions_m','check_status'):
+    for key in ('calibration_method','template_parameters','direct_handles','template_dimensions_m','check_status'):
         if key in record:payload[key]=record[key]
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':'),
                                      allow_nan=False).encode()).hexdigest()
@@ -50,12 +50,18 @@ def verify_sealed_panel(record):
     if scope not in ('perspective_constrained', 'landmark_hull_only','operator_template_alignment'):
         raise ValueError('Unknown calibration projection scope')
     if scope=='operator_template_alignment':
-        from prototype.rink_template import template_panel
-        rebuilt=template_panel(record['template_parameters'],record['panel'])
         if record.get('check_status')!='operator_visual_alignment_only' or record['fit_points'] or record['check_points'] or record['checks']:
             raise ValueError('Template alignment must not claim measured landmark checks')
-        if not np.allclose(rebuilt['camera_model']['projection_xyz_up_to_normalized_source'],record['camera_model']['projection_xyz_up_to_normalized_source'],rtol=1e-10,atol=1e-10):
-            raise ValueError('Template controls and saved physical camera disagree')
+        if 'direct_handles' in record:
+            from prototype.rink_template import DIRECT_HANDLE_KEYS
+            handles = record['direct_handles']
+            if not isinstance(handles, dict) or set(handles) != set(DIRECT_HANDLE_KEYS):
+                raise ValueError('Invalid direct calibration handles')
+        else:
+            from prototype.rink_template import template_panel
+            rebuilt=template_panel(record['template_parameters'],record['panel'])
+            if not np.allclose(rebuilt['camera_model']['projection_xyz_up_to_normalized_source'],record['camera_model']['projection_xyz_up_to_normalized_source'],rtol=1e-10,atol=1e-10):
+                raise ValueError('Template controls and saved physical camera disagree')
     if scope == 'perspective_constrained' and len(record.get('parallel_lines', [])) != 2:
         raise ValueError('Saved perspective mapping has no longitudinal guide evidence')
     if 'camera_model' in record:
