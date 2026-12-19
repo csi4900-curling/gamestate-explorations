@@ -47,10 +47,11 @@ def rink_position(local, *, panel, role, hog_y_m, lateral_sign=1.0,
         raise ValueError("panel must be 'left' or 'right'")
     if role not in ("departure", "receiving"):
         raise ValueError("role must be 'departure' or 'receiving'")
-    if not math.isfinite(tee_distance) or tee_distance <= 0:
+    if isinstance(tee_distance, bool) or not isinstance(tee_distance, (int, float)) or not math.isfinite(tee_distance) or tee_distance <= 0:
         raise ValueError("tee_distance must be finite and positive")
-    if not math.isfinite(lateral_sign) or lateral_sign == 0:
-        raise ValueError("lateral_sign must be finite and nonzero")
+    if isinstance(lateral_sign, bool) or not isinstance(lateral_sign, (int, float)) or float(lateral_sign) not in (1.0, -1.0):
+        raise ValueError("lateral_sign must be +1.0 or -1.0")
+    lateral_sign = float(lateral_sign)
     point = [float(local[0]), float(local[1])]
     if len(local) != 2 or not all(math.isfinite(v) for v in point):
         raise ValueError("Expected a finite 2D local coordinate")
@@ -72,16 +73,29 @@ def handoff_from_rink(departure_rink, receiving_rink, *, departure_time_s,
     cameras did not observe the middle; a high speed means the endpoints are
     inconsistent with stone motion. Neither proves or disproves identity.
     """
+    if len(departure_rink) != 2 or len(receiving_rink) != 2:
+        raise ValueError("Expected finite 2D rink coordinates")
     a = [float(departure_rink[0]), float(departure_rink[1])]
     b = [float(receiving_rink[0]), float(receiving_rink[1])]
-    dt = float(receiving_time_s) - float(departure_time_s)
+    if not all(math.isfinite(v) for v in a + b):
+        raise ValueError("Rink coordinates must be finite")
+    for name, val in (
+        ("max_plausible_speed", max_plausible_speed),
+        ("max_plausible_gap", max_plausible_gap),
+        ("implausible_gap", implausible_gap),
+    ):
+        if isinstance(val, bool) or not math.isfinite(float(val)) or float(val) <= 0:
+            raise ValueError(f"{name} must be finite and positive")
+    t0 = float(departure_time_s)
+    t1 = float(receiving_time_s)
+    dt = (t1 - t0) if (math.isfinite(t0) and math.isfinite(t1)) else None
     dx = b[0] - a[0]
     dy = b[1] - a[1]
     gap = math.hypot(dx, dy)
     gap_status = ("plausible_gap" if gap <= max_plausible_gap
                   else "large_gap" if gap <= implausible_gap
                   else "implausible_gap")
-    if not math.isfinite(dt) or dt <= 0:
+    if dt is None or not math.isfinite(dt) or dt <= 0:
         speed = None
         speed_status = "missing_or_nonpositive_time"
         consistency = "missing_or_nonpositive_time"

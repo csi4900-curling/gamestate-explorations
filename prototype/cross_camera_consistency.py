@@ -10,8 +10,20 @@ def annotate(aggregate):
         by_id = {s['segment_id']: s for s in event['segments']}
         links = []
         for link in event.get('cross_view_links', []):
-            departure = by_id[link['departure_segment']]
-            receiving = by_id[link['receiving_segment']]
+            dep_id = link.get('departure_segment')
+            rec_id = link.get('receiving_segment')
+            departure = by_id.get(dep_id)
+            receiving = by_id.get(rec_id)
+            if departure is None or receiving is None:
+                links.append({'departure_segment': dep_id,
+                              'receiving_segment': rec_id,
+                              'paired_samples': 0,
+                              'median_m': None,
+                              'maximum_m': None,
+                              'samples': [],
+                              'status': 'missing_segment',
+                              'physical_identity_verified': False})
+                continue
             a = {p['time_s']: p for p in departure.get('geometry_samples', [])
                  if p.get('rink_position_m') is not None}
             b = {p['time_s']: p for p in receiving.get('geometry_samples', [])

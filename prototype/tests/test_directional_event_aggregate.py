@@ -163,3 +163,95 @@ def test_unclaimed_departure_crossing_is_promoted_but_paired_departures_are_not(
     assert promoted[0]['source'] == 'calibrated_metric_hog_crossing'
     assert updated_roles['D00001']['role'] == 'departure'
     assert updated_roles['D00001']['panel'] == 'right'
+
+
+def test_receiving_counterpart_not_truncated_at_35s_flight_window(tmp_path):
+    """Slow draws that cross the receiving hog within 35s must not be cut off before settling."""
+    video = tmp_path / 'fixture.bin'
+    video.write_bytes(b'slow draw fixture')
+    run = tmp_path / 'run'
+    run.mkdir()
+    observations, boards = [], []
+    # Left departure track 1 crosses at t=10.5s (y=-6..-7); right receiving track 2 crosses
+    # hog (y=+6.401) at t=40.5s (dt=30s <= 35s) and continues settling until t=52.0s!
+    # Next event does not happen until t=80.0s (source_interval=[0, 80]).
+    for t in range(0, 60):
+        raw = {'time_s': float(t), 'frame_index': t, 'tracked_observations': []}
+        state = {
+            'time_s': float(t), 'frame_index': t,
+            'boards': {
+                p: {
+                    'stones': [],
+                    'registration': {'status': 'fixture'},
+                    'homography_normalized_pixels_to_local_metres': [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                }
+                for p in ('left', 'right')
+            },
+        }
+        if 9 <= t <= 12:
+            px = [100.0, 200.0 - 10.0 * (t - 9)]
+            xy = [0.0, -5.0 - 1.5 * (t - 9)]  # -5.0, -6.5, -8.0, -9.5 -> crosses -6.401
+            raw['tracked_observations'].append({
+                'track_id': 1, 'point_normalized': [px[0] / 640, px[1] / 360],
+                'pixel': px, 'bbox_xyxy': [90, 180, 110, 210], 'confidence': 0.9,
+            })
+            state['boards']['left']['stones'].append({
+                'tracker_id': 1, 'pixel': px, 'confidence': 0.9,
+                'ice_plane_local_m': xy, 'height_adjusted_local_m': xy,
+            })
+        if 39 <= t <= 52:
+            px = [500.0, 100.0 + 10.0 * (t - 39)]
+            xy = [0.0, 7.5 - 0.6 * (t - 39)]  # 7.5 down to -0.3 -> crosses +6.401 around 40.8s, settles at 52s
+            raw['tracked_observations'].append({
+                'track_id': 2, 'point_normalized': [px[0] / 640, px[1] / 360],
+                'pixel': px, 'bbox_xyxy': [490, 90, 510, 110], 'confidence': 0.9,
+            })
+            state['boards']['right']['stones'].append({
+                'tracker_id': 2, 'pixel': px, 'confidence': 0.9,
+                'ice_plane_local_m': xy, 'height_adjusted_local_m': xy,
+            })
+        observations.append(raw)
+        boards.append(state)
+    dep_event = {
+        'id': 'L00001', 'track_id': 1, 'crossing_time_s': 10.0,
+        'crossing_point_normalized': [100 / 640, 190 / 360],
+        'observations': [
+            {'time_s': 9.0, 'pixel': [100.0, 200.0]},
+            {'time_s': 10.0, 'pixel': [100.0, 190.0]},
+        ],
+    }
+    (run / 'events.json').write_text(json.dumps({
+        'source_sha256': digest(video), 'source_size_px': [640, 360],
+        'source_interval_s': [0.0, 80.0], 'sample_step_frames': 1, 'source_fps': 1.0,
+        'events': [dep_event],
+    }))
+    for name, rows in (('observations.jsonl', observations), ('match-observations.jsonl', boards)):
+        (run / name).write_text(''.join(json.dumps(r) + '\n' for r in rows))
+    out = build(video, run, tmp_path / 'agg.json', hog_y_by_panel={'left': -6.401, 'right': 6.401})
+    ev = out['events'][0]
+    rec_seg = next(s for s in ev['segments'] if s['role'] == 'receiving')
+    assert rec_seg['pixel_points'][-1]['time_s'] == 52.0
+    assert out['provenance']['promoted_calibrated_receiving_crossings'] == 0
+    assert out['provenance']['promoted_calibrated_departure_crossings'] == 0
+
+
+def test_retain_camera_crossings_preserves_exact_link_basis_labels():
+    from prototype.directional_event_aggregate import retain_camera_crossings
+
+    events = [
+        {'id': 'E1', 'track_id': 1, 'crossing_time_s': 10.0, 'crossing_point_normalized': [0.2, 0.5]},
+        {'id': 'E2', 'track_id': 2, 'crossing_time_s': 50.0, 'crossing_point_normalized': [0.8, 0.5]},
+    ]
+    c1 = {'id': 'approach:right:10', 'panel': 'right', 'role': 'receiving', 'track_id': 10, 'crossing_time_s': 20.0}
+    c2 = {'id': 'post_hog_dep:left:20', 'panel': 'left', 'role': 'departure', 'track_id': 20, 'crossing_time_s': 40.0}
+    hyps = {
+        'E1': {'status': 'provisional_unique_receiving_approach_short_of_hog', 'candidates': [c1]},
+        'E2': {'status': 'provisional_unique_post_hog_departure', 'candidates': [c2]},
+    }
+    output_events = [
+        {'candidate_id': 'E1', 'cross_view_links': [{'departure_segment': 'E1:primary', 'receiving_segment': 'E1:receiving:10'}]},
+        {'candidate_id': 'E2', 'cross_view_links': [{'departure_segment': 'E2:departure:20', 'receiving_segment': 'E2:primary'}]},
+    ]
+    retained = retain_camera_crossings([c1, c2], events, hyps, output_events)
+    assert retained[0]['association_status'] == 'provisional_unique_receiving_approach_short_of_hog'
+    assert retained[1]['association_status'] == 'provisional_unique_post_hog_departure'

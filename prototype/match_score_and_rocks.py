@@ -46,11 +46,13 @@ def throw_direction(agg_event, eff_event):
     }
     if not rec_panels and eff_event and eff_event.get('panel') in ('left', 'right'):
         rec_panels = {eff_event['panel']}
-    if dep_panels == {'left'} or rec_panels == {'right'}:
-        return 'left_to_right'
-    if dep_panels == {'right'} or rec_panels == {'left'}:
-        return 'right_to_left'
-    return None
+    if len(dep_panels) > 1 or len(rec_panels) > 1:
+        return None
+    dep_dir = 'left_to_right' if dep_panels == {'left'} else ('right_to_left' if dep_panels == {'right'} else None)
+    rec_dir = 'left_to_right' if rec_panels == {'right'} else ('right_to_left' if rec_panels == {'left'} else None)
+    if dep_dir and rec_dir and dep_dir != rec_dir:
+        return None
+    return dep_dir or rec_dir
 
 
 def segment_ends(throws, max_throws_per_end=16):
@@ -67,9 +69,13 @@ def segment_ends(throws, max_throws_per_end=16):
     for i, item in enumerate(throws):
         d = item['direction']
         if d is not None and current_dir is not None and d != current_dir:
-            # Confirm reversal if next known direction also matches d, OR current end already has >= 10 throws.
+            # Confirm reversal if next known direction also matches d, at end of clip, or end reached max throws.
             future = [x for x in dirs[i + 1:i + 4] if x is not None]
-            confirmed = (future and future[0] == d) or count_in_end >= 10 or (not future and count_in_end >= 4)
+            confirmed = (
+                (bool(future) and future[0] == d)
+                or (not future and count_in_end >= 4)
+                or count_in_end >= max_throws_per_end
+            )
             if confirmed:
                 end_idx += 1
                 current_dir = d
@@ -85,25 +91,84 @@ def segment_ends(throws, max_throws_per_end=16):
     return assigned
 
 
-def throw_kinematics(agg_event, eff_event):
-    """Compute receiving-view speed and lateral curl displacement on mapped samples."""
+def _throw_kinematics_with_status(agg_event, eff_event):
+    """Compute receiving-view speed and lateral curl on continuous bounded calibrated samples."""
     rec_segs = [s for s in agg_event.get('segments', []) if s.get('role') == 'receiving']
     if len(rec_segs) != 1:
-        return None
-    pts = [p for p in rec_segs[0].get('geometry_samples', []) if p.get('rink_position_m') is not None]
+        return None, 'missing_or_ambiguous_receiving_segment'
+    rec_seg = rec_segs[0]
+    pts = [p for p in rec_seg.get('geometry_samples', []) if p.get('rink_position_m') is not None]
     if len(pts) < 4:
-        return None
-    # Restrict to before settle start if available.
-    if eff_event and eff_event.get('settle_interval_s'):
-        stop_t = eff_event['settle_interval_s'][0]
-        pts = [p for p in pts if p['time_s'] <= stop_t]
+        return None, 'insufficient_mapped_samples'
+
+    # Require an explicit bounded travel window (resolved settle interval or quiet board extent).
+    stop_t = None
+    if eff_event and eff_event.get('status') != 'unresolved' and eff_event.get('settle_interval_s'):
+        stop_t = float(eff_event['settle_interval_s'][0])
+    elif (agg_event.get('throw_extent') or {}).get('status') == 'quiet_board_proposal':
+        ext = agg_event['throw_extent']
+        if ext.get('quiet_interval_s'):
+            stop_t = float(ext['quiet_interval_s'][0])
+        elif ext.get('end_time_s') is not None:
+            stop_t = float(ext['end_time_s'])
+    if stop_t is None:
+        return None, 'unbounded_or_unresolved_throw'
+
+    # Trim lower bound at arrival_time_s to prevent reused tracker IDs from spanning earlier stones.
+    if eff_event and eff_event.get('arrival_time_s') is not None:
+        start_t = float(eff_event['arrival_time_s'])
+        pts = [p for p in pts if p['time_s'] >= start_t - 1e-6]
+    pts = [p for p in pts if p['time_s'] <= stop_t + 1e-6]
+
+    # Truncate strictly before any collision-swap timestamp involving this track so derivatives
+    # never cross an identity swap.
+    truncated_swap = False
+    if eff_event and eff_event.get('collision_swaps_repaired'):
+        rec_tid = rec_seg.get('tracker_id')
+        del_tid = eff_event.get('delivered_tracker_id')
+        swap_cut = None
+        for sw in eff_event.get('collision_swaps_repaired') or []:
+            if sw.get('swap_time_s') is None:
+                continue
+            tids = sw.get('tracker_ids') or []
+            if (rec_tid is None and del_tid is None) or not tids or rec_tid in tids or del_tid in tids:
+                st = float(sw['swap_time_s'])
+                swap_cut = st if swap_cut is None else min(swap_cut, st)
+        if swap_cut is not None:
+            before_swap = [p for p in pts if p['time_s'] < swap_cut - 1e-6]
+            if len(before_swap) < len(pts):
+                truncated_swap = True
+            pts = before_swap
+
     if len(pts) < 4:
-        return None
+        return None, 'insufficient_samples_before_swap_or_settle' if truncated_swap else 'insufficient_bounded_samples'
+
+    # Sort chronologically and enforce continuity: refuse/truncate across sample gaps > 1.0 s.
+    pts = sorted(pts, key=lambda p: p['time_s'])
+    dedup = [pts[0]]
+    for p in pts[1:]:
+        if p['time_s'] > dedup[-1]['time_s'] + 1e-9:
+            dedup.append(p)
+    runs = []
+    cur = [dedup[0]]
+    for p in dedup[1:]:
+        if p['time_s'] - cur[-1]['time_s'] > 1.0 + 1e-6:
+            runs.append(cur)
+            cur = [p]
+        else:
+            cur.append(p)
+    runs.append(cur)
+    truncated_gap = len(runs) > 1
+    pts = max(runs, key=len)
+    if len(pts) < 4:
+        return None, 'sample_gap_exceeds_limit' if truncated_gap else 'insufficient_continuous_samples'
+
     t0, p0 = pts[0]['time_s'], pts[0]['rink_position_m']
     t1, p1 = pts[-1]['time_s'], pts[-1]['rink_position_m']
     dt = t1 - t0
     if dt <= 0.3:
-        return None
+        return None, 'duration_too_short'
+    steps = [pts[i + 1]['time_s'] - pts[i]['time_s'] for i in range(len(pts) - 1)]
     dist = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
     # Lateral curl: deviation from initial heading vector (first 1.0s) to final position.
     early = [p for p in pts if p['time_s'] <= t0 + 1.0]
@@ -117,13 +182,38 @@ def throw_kinematics(agg_event, eff_event):
         # Signed perpendicular distance from initial velocity ray to final point (metres).
         dx, dy = p1[0] - p0[0], p1[1] - p0[1]
         lateral_m = (vx * dy - vy * dx) / vnorm
+    kin_status = (
+        'truncated_before_gap_or_swap'
+        if (truncated_gap or truncated_swap)
+        else 'computed_on_continuous_calibrated_samples'
+    )
     return {
         'receiving_observed_duration_s': round(dt, 2),
         'receiving_path_chord_m': round(dist, 2),
         'receiving_mean_speed_m_s': round(dist / dt, 2),
         'lateral_curl_m': round(lateral_m, 3) if lateral_m is not None else None,
         'mapped_samples': len(pts),
-    }
+        'sampling_interval_s': round(float(median(steps)), 4),
+        'max_sample_step_s': round(float(max(steps)), 4),
+        'units': {
+            'duration': 's',
+            'distance': 'm',
+            'speed': 'm/s',
+            'lateral_curl': 'm',
+            'sampling_interval': 's',
+        },
+        'position_uncertainty_m': None,
+        'position_uncertainty_status': 'unmeasured_inherits_unverified_calibration',
+        'truncated_before_collision_swap': truncated_swap,
+        'truncated_at_sample_gap': truncated_gap,
+        'kinematics_status': kin_status,
+    }, kin_status
+
+
+def throw_kinematics(agg_event, eff_event):
+    """Compute receiving-view speed and lateral curl displacement on mapped samples."""
+    kin, _ = _throw_kinematics_with_status(agg_event, eff_event)
+    return kin
 
 
 def _ocr_readings(score_obs_path):
@@ -141,18 +231,26 @@ def _ocr_readings(score_obs_path):
 
 
 def _ocr_snapshot_after(ocr_rows, after_t, before_t, team_labels):
-    """Return latest OCR reading with valid totals or end cells between after_t and before_t."""
+    """Return latest complete OCR reading (or latest partial if no complete) between after_t and before_t."""
     candidates = [r for r in ocr_rows if after_t <= r['time_s'] <= before_t]
+    latest_partial = None
     for r in reversed(candidates):
         totals = {team: (r.get('totals') or {}).get(team, {}).get('value') for team in team_labels}
-        if any(v is not None for v in totals.values()):
+        if all(v is not None for v in totals.values()):
             return {
                 'time_s': r['time_s'],
                 'totals': totals,
                 'displayed_end': r.get('displayed_end'),
                 'status': 'ocr_observed_unverified',
             }
-    return None
+        if latest_partial is None and any(v is not None for v in totals.values()):
+            latest_partial = {
+                'time_s': r['time_s'],
+                'totals': totals,
+                'displayed_end': r.get('displayed_end'),
+                'status': 'ocr_observed_partial_unverified',
+            }
+    return latest_partial
 
 
 def build(*, aggregate, effects, state_config, score_observations=None, revolutions=None, output=None):
@@ -174,23 +272,73 @@ def build(*, aggregate, effects, state_config, score_observations=None, revoluti
     for eid in ordered_ids:
         ae = agg_by_id.get(eid, {})
         ee = eff_by_id[eid]
-        # Prefer delivered stone's unanimous track colour, fall back to event colour.
+        # Prefer delivered stone's unanimous track colour; check ee['delivered_colour'] when the
+        # stone exited play; never silently treat a non-unanimous track or fallback as unanimous.
         delivered_colour = None
-        for st in ee.get('stones', []):
-            if st.get('change') == 'delivered' and not st.get('colour_differs_along_track'):
-                delivered_colour = st.get('colour')
-                break
-        if delivered_colour is None and ae.get('colour') in ('red', 'yellow'):
-            delivered_colour = ae['colour']
+        colour_provenance = None
+        delivered_stone = next((st for st in ee.get('stones', []) if st.get('change') == 'delivered'), None)
+        delivered_tid = ee.get('delivered_tracker_id')
+        inconsistent_tids = set(ee.get('tracks_with_inconsistent_colour') or [])
+        delivered_track_inconsistent = bool(
+            (delivered_stone and delivered_stone.get('colour_differs_along_track'))
+            or (delivered_tid is not None and delivered_tid in inconsistent_tids)
+        )
+        if delivered_stone is not None:
+            if not delivered_stone.get('colour_differs_along_track') and delivered_stone.get('colour') in ('red', 'yellow'):
+                delivered_colour = delivered_stone['colour']
+                colour_provenance = 'unanimous_delivered_track'
+            elif delivered_stone.get('colour_differs_along_track'):
+                if ae.get('colour') in ('red', 'yellow'):
+                    delivered_colour = ae['colour']
+                    colour_provenance = 'event_colour_fallback_track_non_unanimous'
+                elif delivered_stone.get('colour') in ('red', 'yellow'):
+                    delivered_colour = delivered_stone['colour']
+                    colour_provenance = 'delivered_track_non_unanimous'
+                else:
+                    colour_provenance = 'non_unanimous_delivered_track_unknown'
+            elif ee.get('delivered_colour') in ('red', 'yellow'):
+                delivered_colour = ee['delivered_colour']
+                colour_provenance = (
+                    'effects_delivered_colour_non_unanimous'
+                    if delivered_track_inconsistent
+                    else 'effects_delivered_colour'
+                )
+            elif ae.get('colour') in ('red', 'yellow'):
+                delivered_colour = ae['colour']
+                colour_provenance = 'aggregate_event_colour_fallback'
+        else:
+            if ee.get('delivered_colour') in ('red', 'yellow'):
+                delivered_colour = ee['delivered_colour']
+                colour_provenance = (
+                    'effects_delivered_colour_non_unanimous'
+                    if delivered_track_inconsistent
+                    else 'effects_delivered_colour'
+                )
+            elif ae.get('colour') in ('red', 'yellow'):
+                delivered_colour = ae['colour']
+                colour_provenance = (
+                    'event_colour_fallback_track_non_unanimous'
+                    if delivered_track_inconsistent
+                    else 'aggregate_event_colour_fallback'
+                )
+        colour_unanimous = bool(
+            delivered_colour is not None
+            and not delivered_track_inconsistent
+            and colour_provenance in ('unanimous_delivered_track', 'effects_delivered_colour')
+        )
+        kin, kin_status = _throw_kinematics_with_status(ae, ee)
         raw_throws.append({
             'event_id': eid,
             'crossing_time_s': ee['crossing_time_s'],
             'direction': throw_direction(ae, ee),
             'colour': delivered_colour,
+            'colour_unanimous': colour_unanimous,
+            'colour_provenance': colour_provenance,
             'team': group_to_team.get(delivered_colour) if delivered_colour else None,
             'board_status': ee['status'],
             'points_lying_after': ee.get('points_lying_after'),
-            'kinematics': throw_kinematics(ae, ee),
+            'kinematics': kin,
+            'kinematics_status': kin_status,
             'spin_rate_hz': ((rev_by_id.get(eid, {}).get('sending') or {}).get('rate_hz')
                              or (rev_by_id.get(eid, {}).get('receiving') or {}).get('rate_hz')),
         })
@@ -223,24 +371,35 @@ def build(*, aggregate, effects, state_config, score_observations=None, revoluti
     # Assemble per-end board score vs OCR score and running totals.
     ends_list = []
     running_board = {team: 0 for team in team_labels}
+    unknown_ends = []
     end_keys = sorted(ends_map)
     for pos, end_num in enumerate(end_keys):
         ed = ends_map[end_num]
         last_t = ed['throws'][-1]['crossing_time_s']
-        next_t = ends_map[end_keys[pos + 1]]['throws'][0]['crossing_time_s'] if pos + 1 < len(end_keys) else last_t + 300.0
-        # Final resolved throw in this end gives provisional board points.
+        if pos + 1 < len(end_keys):
+            next_ed = ends_map[end_keys[pos + 1]]
+            next_t = next_ed['throws'][0]['crossing_time_s']
+            next_end_last_t = next_ed['throws'][-1]['crossing_time_s'] if next_ed['throws'] else None
+            ocr_before_t = min(next_t + 180.0, next_end_last_t) if next_end_last_t is not None else next_t + 60.0
+        else:
+            ocr_before_t = last_t + 300.0
+        # Use ONLY the end's final throw for provisional end score; never substitute an earlier throw.
+        final_throw = ed['throws'][-1]
         board_pts = None
         board_source_event = None
-        for th in reversed(ed['throws']):
-            pts = (th.get('points_lying_after') or {}).get('conditional_points_by_group')
+        if final_throw.get('board_status') != 'unresolved':
+            pts = (final_throw.get('points_lying_after') or {}).get('conditional_points_by_group')
             if pts is not None:
                 board_pts = {group_to_team.get(g, g): int(v) for g, v in pts.items()}
-                board_source_event = th['event_id']
-                break
+                board_source_event = final_throw['event_id']
         if board_pts is not None:
             for team in team_labels:
                 running_board[team] += board_pts.get(team, 0)
-        ocr_snap = _ocr_snapshot_after(ocr_rows, last_t, next_t + 180.0, team_labels)
+            end_score_status = 'partial_unknown_ends' if unknown_ends else 'provisional_board_and_unverified_ocr'
+        else:
+            unknown_ends.append(end_num)
+            end_score_status = 'incomplete_final_throw_unresolved'
+        ocr_snap = _ocr_snapshot_after(ocr_rows, last_t, ocr_before_t, team_labels)
         ends_list.append({
             'end_index': end_num,
             'direction': ed['direction'],
@@ -250,8 +409,10 @@ def build(*, aggregate, effects, state_config, score_observations=None, revoluti
             'provisional_end_score_from_board': board_pts,
             'provisional_board_source_event': board_source_event,
             'provisional_running_total_from_board': dict(running_board),
+            'provisional_running_total_complete': len(unknown_ends) == 0,
+            'unknown_ends': list(unknown_ends),
             'ocr_running_total_observation': ocr_snap,
-            'score_status': 'provisional_board_and_unverified_ocr',
+            'score_status': end_score_status,
         })
 
     # Aggregate cross-end rock-pair behavior (for Canada team rock comparison).
@@ -315,6 +476,9 @@ def build(*, aggregate, effects, state_config, score_observations=None, revoluti
             'inferred_ends': len(ends_list),
             'total_throws': len(raw_throws),
             'provisional_final_total_from_board': running_board,
+            'provisional_final_total_complete': len(unknown_ends) == 0,
+            'unknown_ends': list(unknown_ends),
+            'score_status': 'partial_unknown_ends' if unknown_ends else 'provisional_board_and_unverified_ocr',
             'official_scoring_verified': False,
             'physical_rock_identity_verified': False,
         },

@@ -237,3 +237,64 @@ def test_loading_a_confirmed_mapping_never_calls_the_optimizer(tmp_path,monkeypa
     monkeypatch.setattr(module,'least_squares',forbidden)
     loaded=load_bundle(path)
     assert loaded['calibrations'][0]['panels']['left']['H_normalized_source_to_local_m']==original
+
+
+def test_fit_markings_panel_uses_l2_gate_for_point_checks_and_guards_singular_init(monkeypatch):
+    from prototype import rink_calibration as module
+    spec, G = traced_example('left')
+    # Add a named check landmark shifted by (+4.8, +4.8) px: L_inf=4.8 <= 6.0, L_2=6.79 > 6.0.
+    pt_px = project(G, [[0.0, 0.0]])[0] + np.array([4.8, 4.8])
+    spec['check_points'].append({'landmark_id': 'tee', 'pixel_normalized': (pt_px / [1920, 1080]).tolist()})
+    cal = fit_panel(spec, 'left')
+    assert cal['status'] == 'rejected'
+    assert cal['maximum_check_reprojection_px_at_1080p'] == pytest.approx(np.hypot(4.8, 4.8), abs=0.05)
+    assert 'Withheld markings fail the image reprojection check' in cal['reasons']
+
+    # Guard singular cv2.findHomography in mixed exact+curve mode by falling back to ellipse init.
+    spec2, G2 = traced_example('left')
+    for lid, xy in [('tee', [0.0, 0.0]), ('outer_left', [-1.829, 0.0]),
+                    ('outer_right', [1.829, 0.0]), ('hog_centre', [0.0, -6.401])]:
+        px = project(G2, [xy])[0] + np.array([0.05, 0.05])
+        spec2['fit_points'].append({'landmark_id': lid, 'pixel_normalized': (px / [1920, 1080]).tolist()})
+    monkeypatch.setattr(module.cv2, 'findHomography', lambda *a, **kw: (None, None))
+    cal2 = fit_panel(spec2, 'left')
+    assert cal2['status'] == 'checks_passed', cal2['reasons']
+
+
+def test_load_bundle_missing_image_panel_mismatch_and_record_sha256(tmp_path):
+    from prototype.rink_calibration import record_digest
+    path, spec, _ = bundle(tmp_path)
+    # 1. Legacy bundle without record_sha256 loads cleanly.
+    assert load_bundle(path)
+
+    # 2. Panel name mismatch raises ValueError.
+    bad_panel = copy.deepcopy(spec)
+    bad_panel['calibrations'][0]['panels']['left'] = copy.deepcopy(spec['calibrations'][0]['panels']['right'])
+    p_mismatch = tmp_path / 'mismatch.json'
+    p_mismatch.write_text(json.dumps(bad_panel))
+    with pytest.raises(ValueError, match='panel mismatch'):
+        load_bundle(p_mismatch)
+
+    # 3. Missing anchor image raises ValueError (not FileNotFoundError).
+    bad_img = copy.deepcopy(spec)
+    bad_img['calibrations'][0]['panels']['left']['frame']['image_path'] = 'nonexistent.png'
+    p_missing = tmp_path / 'missing.json'
+    p_missing.write_text(json.dumps(bad_img))
+    with pytest.raises(ValueError, match='anchor image'):
+        load_bundle(p_missing)
+
+    # 4. record_sha256 is verified when present and catches metadata tampering.
+    sealed = copy.deepcopy(spec)
+    sealed['calibrations'][0]['reviewer'] = 'Alice'
+    sealed['calibrations'][0]['operator_kind'] = 'human'
+    sealed['calibrations'][0]['record_sha256'] = record_digest(sealed['calibrations'][0])
+    p_sealed = tmp_path / 'sealed.json'
+    p_sealed.write_text(json.dumps(sealed))
+    assert load_bundle(p_sealed)
+
+    tampered = copy.deepcopy(sealed)
+    tampered['calibrations'][0]['reviewer'] = 'Bob'
+    p_tampered = tmp_path / 'tampered.json'
+    p_tampered.write_text(json.dumps(tampered))
+    with pytest.raises(ValueError, match='record metadata changed'):
+        load_bundle(p_tampered)

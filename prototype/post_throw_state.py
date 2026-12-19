@@ -1,5 +1,4 @@
 """Synchronized stone-observations viewer backed by saved detections, geometry, and track colours."""
-from collections import Counter
 import html
 import json
 import os
@@ -134,8 +133,6 @@ def build_board_viewer(*, public_run, effects, config_path, video, output, track
     Avoids superseded HMM motion fitting, duplicate board re-scoring, and hidden JPEG
     snapshot decoding while preserving the full synchronized video/projection board viewer.
     """
-    from collections import Counter
-
     started = time.perf_counter()
     public_run, output = Path(public_run), Path(output)
     if output.exists() and any(output.iterdir()):
@@ -149,14 +146,12 @@ def build_board_viewer(*, public_run, effects, config_path, video, output, track
     colour_map = {'left': {}, 'right': {}}
     if track_colours and Path(track_colours).exists():
         tc_doc = json.loads(Path(track_colours).read_text())
+        tc_source = tc_doc.get('source_sha256')
+        if tc_source and tc_source != source_hash:
+            raise ValueError('Track colours source does not match public run')
         for panel in ('left', 'right'):
-            panel_cols = dict(tc_doc.get('tracks', {}).get(panel, {}))
-            for tid, ev in tc_doc.get('evidence', {}).get(panel, {}).items():
-                if panel_cols.get(tid) is None:
-                    preds = [r.get('prediction') for r in ev.get('samples', []) if r.get('prediction')]
-                    if preds:
-                        panel_cols[tid] = Counter(preds).most_common(1)[0][0]
-            colour_map[panel] = panel_cols
+            # Preserve sample_disagreement (None) tracks as explicitly unknown rather than guessing via majority vote.
+            colour_map[panel] = dict(tc_doc.get('tracks', {}).get(panel, {}))
     output.mkdir(parents=True, exist_ok=True)
     timeline = BoardTimeline(output / 'board-timeline')
     with (public_run / 'match-observations.jsonl').open() as stream:

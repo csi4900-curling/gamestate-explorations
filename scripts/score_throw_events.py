@@ -9,8 +9,16 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "prototype"))
-from throw_event_benchmark import evaluate_events
-from event_acceptance import assess_recording
+try:
+    from throw_event_benchmark import evaluate_events
+    from event_acceptance import assess_recording
+except ModuleNotFoundError as exc:
+    sys.stderr.write(
+        "scripts/score_throw_events.py requires archived pre-consolidation module "
+        f"{exc.name!r} (prototype/throw_event_benchmark.py, prototype/event_acceptance.py; "
+        "git history through commit 1e6c5e8).\n"
+    )
+    raise SystemExit(2) from None
 
 
 def sha(path):

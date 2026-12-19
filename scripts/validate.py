@@ -5,11 +5,8 @@ import argparse
 import json
 import os
 import shutil
-import socket
 import subprocess
 import sys
-import time
-import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
@@ -60,7 +57,11 @@ run(
         "scripts",
     ],
 )
-run("unit", [sys.executable, "-m", "unittest", "discover", "-s", "prototype/tests", "-v"])
+test_env = dict(os.environ)
+test_env["PYTHONPATH"] = str(ROOT) + (
+    os.pathsep + test_env["PYTHONPATH"] if test_env.get("PYTHONPATH") else ""
+)
+run("unit", [sys.executable, "-m", "pytest", "-v", "prototype/tests"], env=test_env)
 run(
     "geometry",
     [
@@ -108,45 +109,15 @@ if args.artifacts:
     run("artifacts", [sys.executable, "scripts/check_artifacts.py"])
 if args.browser:
     browser_python = os.environ.get("CURLING_BROWSER_PYTHON", sys.executable)
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    env = dict(os.environ, CURLING_BASE_URL=f"http://127.0.0.1:{port}")
-    with (out / "server.txt").open("w") as log:
-        proc = subprocess.Popen(
-            [sys.executable, "prototype/server.py", "--port", str(port)],
-            cwd=ROOT,
-            stdout=log,
-            stderr=subprocess.STDOUT,
+    briefing_check = ROOT / "research/meeting/check_briefing.py"
+    if (ROOT / "supervisor-briefing.html").is_file() and briefing_check.is_file():
+        run("briefing", [browser_python, str(briefing_check)])
+    else:
+        print(
+            "Skipping archived browser checks: historical prototype/server.py and "
+            "prototype/scripts/check_*.py scripts were archived in git history (through 1e6c5e8).",
+            flush=True,
         )
-        try:
-            for _ in range(100):
-                if proc.poll() is not None:
-                    raise RuntimeError("Validation server exited")
-                try:
-                    with urllib.request.urlopen(env["CURLING_BASE_URL"], timeout=0.5):
-                        break
-                except OSError:
-                    time.sleep(0.1)
-            else:
-                raise RuntimeError("Validation server did not start")
-            for name in [
-                "check_stone_accuracy_browser",
-                "check_rectification_browser",
-                "check_body_browser",
-                "check_throw_browser",
-                "check_throw_segments",
-                "check_cross_view",
-            ]:
-                run(name, [browser_python, "prototype/scripts/" + name + ".py"], env)
-            run("briefing", [browser_python, "research/meeting/check_briefing.py"], env)
-        finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
 report = {
     "python": sys.version,
     "checks": results,

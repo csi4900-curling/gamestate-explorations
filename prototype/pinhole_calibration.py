@@ -34,18 +34,23 @@ def refine_camera(record):
         plane=K@np.column_stack([R[:,:2],p[3:6]])
         return plane,K,R
     def marking_errors(H,rows):
-        pixels=[];metres=[]
+        pixels=[];norms=[];metres=[]
+        inv_H=np.linalg.inv(H)
         for px,world,feature in rows:
             if world is not None:
-                pixels.extend(project(np.linalg.inv(H),[world])[0]-px)
+                pe=project(inv_H,[world])[0]-px
+                pixels.extend(pe)
+                norms.append(float(np.hypot(pe[0],pe[1])))
                 metres.append(float(np.linalg.norm(project(H,[px])[0]-world)))
             else:
                 q=project(H,[px,px+[.5,0],px-[.5,0],px+[0,.5],px-[0,.5]])
                 values=(np.linalg.norm(q,axis=1)-feature['value_m'] if feature['kind']=='ring'
                         else q[:,0 if feature['kind']=='x' else 1]-feature['value_m'])
-                pixels.append(values[0]/max(np.linalg.norm([values[1]-values[2],values[3]-values[4]]),1e-9))
+                err=values[0]/max(np.linalg.norm([values[1]-values[2],values[3]-values[4]]),1e-9)
+                pixels.append(err)
+                norms.append(abs(float(err)))
                 metres.append(abs(float(values[0])))
-        return np.asarray(pixels),metres
+        return np.asarray(pixels),norms,metres
     constraint_count=sum(2 if world is not None else 1 for _,world,_ in observations[:n])+2*len(guides)
     def residual(p):
         try:
@@ -69,13 +74,15 @@ def refine_camera(record):
     if not solutions:raise ValueError('Physical camera calibration did not converge')
     opt=min(solutions,key=lambda r:r.fun@r.fun)
     plane,K,R=camera(opt.x);H=np.linalg.inv(plane)
-    fit_px,fit_m=marking_errors(H,observations[:n]);check_px,check_m=marking_errors(H,observations[n:])
+    fit_px,fit_norms,fit_m=marking_errors(H,observations[:n]);check_px,check_norms,check_m=marking_errors(H,observations[n:])
     guide_px=_guide_errors(H,opt.x[7:],guides)
     reasons=[]
     rank=int(np.linalg.matrix_rank(opt.jac))
     if rank<len(opt.x):reasons.append('Physical camera parameters are unidentifiable from these static markings')
-    if max(abs(fit_px))>POLICY['maximum_fit_error_px_at_1080p']:reasons.append('Static fit markings fail the physical camera model')
-    if max(abs(check_px))>POLICY['maximum_check_error_px_at_1080p']:reasons.append('Withheld markings fail the physical camera image check')
+    origin,x_axis,y_axis=project(plane,[[0.,0.],[.1,0.],[0.,.1]])
+    if x_axis[0]<=origin[0] or y_axis[1]<=origin[1]:reasons.append('Rink axes are reversed: +x is camera-right and +y is toward the foreground')
+    if max(fit_norms)>POLICY['maximum_fit_error_px_at_1080p']:reasons.append('Static fit markings fail the physical camera model')
+    if max(check_norms)>POLICY['maximum_check_error_px_at_1080p']:reasons.append('Withheld markings fail the physical camera image check')
     if max(check_m)>POLICY['maximum_check_error_m']:reasons.append('Withheld markings fail the physical camera metric check')
     if len(guide_px) and max(abs(guide_px))>POLICY['maximum_fit_error_px_at_1080p']:reasons.append('Longitudinal guides fail the physical camera model')
     # The local X-right/Y-foreground convention has Z-up opposite R's third
@@ -83,21 +90,30 @@ def refine_camera(record):
     P=np.column_stack([plane[:,:2],-K@R[:,2],plane[:,2]])
     centre=-np.linalg.inv(P[:,:3])@P[:,3]
     if centre[2]<=0:reasons.append('Camera is not above the ice plane')
-    depths=[float((plane@np.r_[world,1.])[2]) for _,world,_ in observations if world is not None]
-    if depths and min(depths)<=0:reasons.append('Marked rink lies behind the fitted camera')
+    tee_depth=float((P@np.array([0.,0.,0.,1.]))[2])
+    behind=abs(tee_depth)<=1e-6 or not np.isfinite(tee_depth)
+    if not behind:
+        for px,world,_ in observations:
+            xy=world if world is not None else project(H,[px])[0]
+            depth=float((P@np.array([xy[0],xy[1],0.,1.]))[2])
+            if not np.isfinite(depth) or depth*tee_depth<=0.0 or abs(depth)<=1e-6:
+                behind=True
+                break
+    if behind:reasons.append('Marked rink lies behind the fitted camera')
     normalise=np.diag([1/3.,1/3.,1.])
     result=copy.deepcopy(record)
     result.update(status='rejected' if reasons else 'checks_passed',reasons=reasons,
                   H_normalized_source_to_local_m=(H@np.diag([3.,3.,1.])).tolist(),
                   overlay_lines_normalized=_overlay(H,panel),
                   maximum_check_error_m=float(max(check_m)),
-                  maximum_check_reprojection_px_at_1080p=float(max(abs(check_px))),
+                  maximum_check_reprojection_px_at_1080p=float(max(check_norms)),
+                  parallel_guide_max_residual_px_at_1080p=float(max(abs(guide_px))) if len(guide_px) else None,
                   fit_rank=rank,free_parameters=len(opt.x),optimizer_evaluations=opt.nfev)
     result['checks']=[]
     for i,(row,obs) in enumerate(zip(fit+checks,observations)):
-        pe,me=marking_errors(H,[obs])
+        _,pn,me=marking_errors(H,[obs])
         result['checks'].append({'landmark_id':row.get('landmark_id',row.get('feature_id')),
-            'use':'fit' if i<n else 'check','reprojection_error_px_at_1080p':float(np.linalg.norm(pe)),
+            'use':'fit' if i<n else 'check','reprojection_error_px_at_1080p':pn[0],
             'local_error_m':me[0],'metric_error_kind':'point_distance' if obs[1] is not None else 'distance_to_marking'})
     result['camera_model']={'type':'pinhole_fixed_panel_principal_square_pixels_v1',
         'projection_xyz_up_to_normalized_source':(normalise@P).tolist(),

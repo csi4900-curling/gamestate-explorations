@@ -38,6 +38,9 @@ class CameraForeground:
         mask=np.zeros(image.shape[:2],np.uint8)
         if result.masks is not None:
             for polygon in result.masks.xy:
-                cv2.fillPoly(mask,[np.rint(polygon).astype(np.int32)],255)
+                pts = np.asarray(polygon)
+                if pts.ndim != 2 or pts.shape[0] < 3 or pts.shape[1] != 2:
+                    continue
+                cv2.fillPoly(mask, [np.rint(pts).astype(np.int32)], 255)
         self.seconds+=time.perf_counter()-started;self.frames+=1
         return mask

@@ -1,16 +1,57 @@
 """Join saved event crossings with per-frame detector and board observations."""
 from itertools import zip_longest
 
+EPISODE_MAX_GAP_S = 30.0
+
+
+def _select_episode(items, crossing_time_s, max_gap_s=EPISODE_MAX_GAP_S):
+    """Select the contiguous observation episode containing or nearest ``crossing_time_s``."""
+    if not items or crossing_time_s is None:
+        return items
+    ordered = sorted(items, key=lambda item: item['time_s'])
+    episodes = [[ordered[0]]]
+    for item in ordered[1:]:
+        if item['time_s'] - episodes[-1][-1]['time_s'] > max_gap_s:
+            episodes.append([item])
+        else:
+            episodes[-1].append(item)
+    for ep in episodes:
+        if ep[0]['time_s'] <= crossing_time_s <= ep[-1]['time_s']:
+            return ep
+    best = min(
+        episodes,
+        key=lambda ep: min(
+            abs(crossing_time_s - ep[0]['time_s']),
+            abs(crossing_time_s - ep[-1]['time_s']),
+        ),
+    )
+    dist = min(
+        abs(crossing_time_s - best[0]['time_s']),
+        abs(crossing_time_s - best[-1]['time_s']),
+    )
+    return best if dist <= max_gap_s else []
+
 
 def make_segment(segment_id, track_id, panel, points, foreign, roles, sample_step_frames, sample_step_s=None):
-    geometry = [{'time_s': s['time_s'], 'pixel': s['pixel'],
-                 'top_view_m': s['stone']['ice_plane_local_m'],
-                 'conditional_height_adjusted_position_m': s['stone']['height_adjusted_local_m'],
-                 'homography_source_pixels_to_local_metres': s['geometry']['homography_normalized_pixels_to_local_metres'],
-                 'status': s['geometry']['registration']['status'], 'calibration': s['geometry']['registration'],
-                 'body_point_support': s['stone'].get('body_point_support'),
-                 'localization': s['stone'].get('height_correction'),
-                 'rink_position_m': None} for s in points]
+    geometry = []
+    for s in points:
+        entry = {
+            'time_s': s['time_s'], 'pixel': s['pixel'],
+            'top_view_m': s['stone']['ice_plane_local_m'],
+            'conditional_height_adjusted_position_m': s['stone']['height_adjusted_local_m'],
+            'homography_source_pixels_to_local_metres': s['geometry']['homography_normalized_pixels_to_local_metres'],
+            'status': s['geometry']['registration']['status'], 'calibration': s['geometry']['registration'],
+            'body_point_support': s['stone'].get('body_point_support'),
+            'localization': s['stone'].get('height_correction'),
+            'rink_position_m': None,
+        }
+        if (
+            s['stone'].get('geometry_backfilled')
+            or (s['stone'].get('height_correction') or {}).get('geometry_backfilled')
+            or (s['geometry'].get('registration') or {}).get('geometry_backfilled')
+        ):
+            entry['geometry_backfilled'] = True
+        geometry.append(entry)
     pixel_points = [{k: s[k] for k in ('time_s', 'frame_index', 'pixel', 'confidence')} for s in points]
     return {'segment_id': segment_id, 'camera': panel + '_split', 'role': roles.get(panel, 'unassigned'), 'colour': None,
             'point_kind': 'body_box_center', 'pixel_points': pixel_points, 'geometry_samples': geometry,
@@ -60,11 +101,23 @@ def assemble(events, observations, boards, source_size, *, camera_roles=None):
     result = []
     for e in events['events']:
         panel = 'left' if e['crossing_point_normalized'][0] < .5 else 'right'
-        points = [s for s in samples[e['track_id']] if s['panel'] == panel]
+        panel_points = [s for s in samples[e['track_id']] if s['panel'] == panel]
+        panel_excluded = [f for f in frozen_excluded[e['track_id']] if f['panel'] == panel]
+        crossing_time_s = e.get('crossing_time_s')
+        if crossing_time_s is not None:
+            combined = (
+                [{'time_s': s['time_s'], '_kind': 'point', '_item': s} for s in panel_points]
+                + [{'time_s': f['time_s'], '_kind': 'excluded', '_item': f} for f in panel_excluded]
+            )
+            episode = _select_episode(combined, crossing_time_s)
+            points = [row['_item'] for row in episode if row['_kind'] == 'point']
+            excluded = [row['_item'] for row in episode if row['_kind'] == 'excluded']
+        else:
+            points = panel_points
+            excluded = panel_excluded
         foreign = sum(s['panel'] != panel for s in samples[e['track_id']])
         segment = make_segment(e['id'] + ':primary', e['track_id'], panel, points, foreign, roles,
                                events['sample_step_frames'], sample_step_s)
-        excluded = [f for f in frozen_excluded[e['track_id']] if f['panel'] == panel]
         if excluded:
             intervals = sorted({tuple(f['frozen_interval_s']) for f in excluded if f['frozen_interval_s']})
             segment['frozen_panel_excluded_points'] = len(excluded)

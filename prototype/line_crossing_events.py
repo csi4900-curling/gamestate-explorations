@@ -32,8 +32,18 @@ def validate_config(config):
 
 
 class LineCrossings:
-    def __init__(self,config):
-        self.config=validate_config(config);self.previous={};self.emitted=set();self.events=[];self.last_time=None
+    def __init__(self,config,*,reemit_gap_s=30.0):
+        if isinstance(reemit_gap_s,bool) or not isinstance(reemit_gap_s,(int,float)) or not math.isfinite(reemit_gap_s) or reemit_gap_s<0:
+            raise ValueError('reemit_gap_s must be finite and nonnegative')
+        self.config=validate_config(config)
+        self.reemit_gap_s=float(reemit_gap_s)
+        self.previous={}
+        self.emitted=set()
+        self.emitted_at={}
+        self.last_seen={}
+        self.suppressed=[]
+        self.events=[]
+        self.last_time=None
 
     def update(self,observations,time_s):
         if self.last_time is not None and time_s<=self.last_time:raise ValueError('Observation times must increase')
@@ -41,6 +51,20 @@ class LineCrossings:
         ids=[o['track_id'] for o in observations]
         if len(set(ids))!=len(ids):raise ValueError('Duplicate tracker ID in frame')
         active=set(ids)
+        # Allow re-emission if a track_id returns after an absence >= reemit_gap_s
+        # (indicating ByteTrack ID reuse after buffer expiry) and >= reemit_gap_s
+        # has elapsed since the previous emission on that line.
+        for tid in active:
+            prev_seen=self.last_seen.get(tid)
+            if prev_seen is not None and time_s-prev_seen>=self.reemit_gap_s:
+                for key in list(self.emitted):
+                    if key[1]==tid and time_s-self.emitted_at[key]>=self.reemit_gap_s:
+                        self.emitted.discard(key)
+                        self.emitted_at.pop(key,None)
+                for key in list(self.previous):
+                    if key[1]==tid:
+                        del self.previous[key]
+            self.last_seen[tid]=time_s
         # Never infer a crossing across a model/detection visibility gap.
         self.previous={key:value for key,value in self.previous.items() if key[1] in active}
         new=[]
@@ -52,16 +76,22 @@ class LineCrossings:
                 if abs(distance)<=line.get('deadband_normalized',0):continue
                 current={'time_s':time_s,'distance':distance,**obs}
                 prev=self.previous.get(key);self.previous[key]=current
-                if prev is None or key in self.emitted or prev['distance']*distance>=0:continue
+                if prev is None or prev['distance']*distance>=0:continue
                 direction='positive' if distance>0 else 'negative'
                 if line['direction'] not in ('both',direction):continue
                 fraction=prev['distance']/(prev['distance']-distance)
                 p=prev['point_normalized'];cross=[p[0]+fraction*(x-p[0]),p[1]+fraction*(y-p[1])]
                 along=((cross[0]-a[0])*dx+(cross[1]-a[1])*dy)/(length*length)
                 if not 0<=along<=1:continue
-                self.emitted.add(key)
+                crossing_time_s=prev['time_s']+fraction*(time_s-prev['time_s'])
+                if key in self.emitted:
+                    self.suppressed.append({'line_id':line['id'],'track_id':obs['track_id'],'time_s':time_s,
+                                            'crossing_time_s':crossing_time_s,'direction':direction,
+                                            'last_emit_time_s':self.emitted_at.get(key)})
+                    continue
+                self.emitted.add(key);self.emitted_at[key]=time_s
                 event={'id':f'L{len(self.events)+1:05d}','line_id':line['id'],'track_id':obs['track_id'],
-                       'crossing_time_s':prev['time_s']+fraction*(time_s-prev['time_s']),
+                       'crossing_time_s':crossing_time_s,
                        'observed_bracket_s':[prev['time_s'],time_s],'confirmed_at_s':time_s,
                        'crossing_point_normalized':cross,'direction':direction,
                        'time_semantics':'linear_estimate_between_observed_stone_box_centres',

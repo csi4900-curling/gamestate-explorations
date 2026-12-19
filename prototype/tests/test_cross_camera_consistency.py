@@ -24,3 +24,14 @@ def test_absent_overlap_is_unknown_not_perfect_agreement():
     result = annotate(aggregate)
     assert result['summary']['camera_consistency']['paired_samples'] == 0
     assert result['summary']['camera_consistency']['median_m'] is None
+
+
+def test_missing_segment_link_does_not_raise_key_error():
+    aggregate = {'summary': {}, 'events': [{
+        'segments': [{'segment_id': 'a', 'geometry_samples': [sample(1, [0, 2])]}],
+        'cross_view_links': [{'departure_segment': 'a', 'receiving_segment': 'missing_seg'}],
+    }]}
+    result = annotate(aggregate)
+    agreement = result['events'][0]['camera_consistency']
+    assert agreement['paired_samples'] == 0
+    assert agreement['links'][0]['status'] == 'missing_segment'

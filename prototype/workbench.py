@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -28,7 +29,76 @@ ROOT = Path(__file__).resolve().parents[1]
 WEB = Path(__file__).with_name("workbench.html")
 
 
-MEDIA_SUFFIXES = {".mp4", ".webm", ".mov", ".mkv"}
+MEDIA_SUFFIXES = {
+    ".mp4",
+    ".m4v",
+    ".webm",
+    ".mov",
+    ".mkv",
+    ".avi",
+    ".ts",
+    ".mts",
+    ".m2ts",
+    ".mpeg",
+    ".mpg",
+    ".ogv",
+    ".flv",
+    ".wmv",
+    ".3gp",
+}
+UNSAFE_UPLOAD_SUFFIXES = {
+    ".html",
+    ".htm",
+    ".xhtml",
+    ".svg",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".css",
+    ".xml",
+}
+
+
+def _sanitize_upload_name(raw_name):
+    """Sanitize uploaded filenames and neutralize active web-document extensions."""
+    name = Path(str(raw_name or "video.mp4")).name
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", name).lstrip(".")[:120]
+    if not name:
+        return "video.bin"
+    if Path(name).suffix.lower() in UNSAFE_UPLOAD_SUFFIXES:
+        stem = name
+        while Path(stem).suffix.lower() in UNSAFE_UPLOAD_SUFFIXES:
+            stem = Path(stem).stem
+        stem = stem.strip("._-") or "video"
+        return stem[:116] + ".bin"
+    return name
+
+
+def _terminate_process(process, timeout=5.0):
+    """Terminate a child process group cleanly, falling back to SIGKILL."""
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            process.terminate()
+        except OSError:
+            return
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                process.kill()
+            except OSError:
+                pass
+        try:
+            process.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def fragmented_mp4(path):
@@ -78,12 +148,20 @@ class VideoHandler(SimpleHTTPRequestHandler):
             self._advertise_ranges = False
         super().end_headers()
 
+    def list_directory(self, path):
+        self.send_error(403, "Directory listing is disabled")
+        return None
+
     def send_head(self):
         self._range = None
         self._advertise_ranges = False
+        req_path = urlsplit(self.path).path
         path = Path(self.translate_path(self.path))
         value = self.headers.get("Range")
-        if not (path.is_file() and path.suffix.lower() in MEDIA_SUFFIXES):
+        if not (
+            path.is_file()
+            and (req_path.startswith("/media/") or path.suffix.lower() in MEDIA_SUFFIXES)
+        ):
             return super().send_head()
         self._advertise_ranges = True
         if not value:
@@ -228,6 +306,7 @@ class Workbench:
         self.history_lock = threading.Lock()
         self.history_cache = {}
         self.runtime_failures = {}
+        self._job_list_cache = {}
         self.external_jobs = {self.identifier(job) for job in external_jobs}
         self.playback_lock = threading.Lock()
         for p in (self.data / "jobs").glob("*/job.json"):
@@ -276,7 +355,13 @@ class Workbench:
                 return source
         except OSError:
             return source
-        cached = self.data / "playback" / (video["id"] + "-faststart.mp4")
+        cache_key = video.get("source_sha256")
+        if not (isinstance(cache_key, str) and re.fullmatch(r"[a-f0-9]{12,64}", cache_key)):
+            try:
+                cache_key = digest(source)
+            except OSError:
+                return source
+        cached = self.data / "playback" / (cache_key + "-faststart.mp4")
         if cached.is_file() and cached.stat().st_mtime >= source.stat().st_mtime:
             return cached
         with self.playback_lock:
@@ -300,13 +385,15 @@ class Workbench:
         result = json.loads(
             (self.data / "jobs" / self.identifier(identifier) / "job.json").read_text()
         )
-        failure=self.runtime_failures.get(identifier)
-        if failure:
-            result.update(failure)
-            try:
-                self.update(identifier,**failure)
-                self.runtime_failures.pop(identifier,None)
-            except OSError:pass  # Keep the live API truthful while storage is unavailable.
+        with self.lock:
+            failure = self.runtime_failures.get(identifier)
+            if failure:
+                result.update(failure)
+                try:
+                    self.update(identifier, **failure)
+                    self.runtime_failures.pop(identifier, None)
+                except OSError:
+                    pass  # Keep the live API truthful while storage is unavailable.
         result["externally_managed"] = identifier in self.external_jobs and result["state"] in ("queued", "running")
         result["reviews"] = self.reviews(identifier)
         from prototype.review_presentation import focused_views
@@ -319,12 +406,11 @@ class Workbench:
         result["viewer_revisions"] = {}
         for key in ("board_url", "trajectory_url", "throw_url"):
             url = result.get(key)
-            if url and url.startswith("/files/"):
-                path = (self.root / unquote(urlsplit(url).path[len("/files/"):])).resolve()
-                if path.is_relative_to(self.root) and path.is_file():
-                    assets = [path, path.with_name("states.js"), path.with_name("rink-data.js"), path.with_name("effects.js")]
-                    fingerprint = "".join(digest(asset) for asset in assets if asset.is_file())
-                    result["viewer_revisions"][key] = hashlib.sha256(fingerprint.encode()).hexdigest()[:16]
+            path = self.resolve_file_url(url) if url else None
+            if path and path.is_file():
+                assets = [path, path.with_name("states.js"), path.with_name("rink-data.js"), path.with_name("effects.js")]
+                fingerprint = "".join(digest(asset) for asset in assets if asset.is_file())
+                result["viewer_revisions"][key] = hashlib.sha256(fingerprint.encode()).hexdigest()[:16]
         events_path = self.data / "jobs" / identifier / "observations/events.json"
         result['has_completed_detector_scan'] = False
         if events_path.exists():
@@ -351,7 +437,6 @@ class Workbench:
     def job_list(self):
         """Lightweight sidebar rows; avoids rebuilding viewer presentations per job."""
         rows = []
-        cache = self.__dict__.setdefault("_job_list_cache", {})
         for p in (self.data / "jobs").glob("*/job.json"):
             identifier = p.parent.name
             events_path = p.parent / "observations/events.json"
@@ -362,7 +447,8 @@ class Workbench:
                 continue
             key = (stat.st_mtime_ns, stat.st_size,
                    events_stat and (events_stat.st_mtime_ns, events_stat.st_size))
-            cached = cache.get(identifier)
+            with self.lock:
+                cached = self._job_list_cache.get(identifier)
             if cached and cached[0] == key:
                 row = dict(cached[1])
             else:
@@ -392,8 +478,10 @@ class Workbench:
                         row["committed_detector_prefix"] = verify_committed_prefix(events_path.parent)
                     except (OSError, ValueError, KeyError, TypeError):
                         pass
-                cache[identifier] = (key, dict(row))
-            failure = self.runtime_failures.get(identifier)
+                with self.lock:
+                    self._job_list_cache[identifier] = (key, dict(row))
+            with self.lock:
+                failure = self.runtime_failures.get(identifier)
             if failure:
                 row.update(failure)
             rows.append(row)
@@ -451,8 +539,53 @@ class Workbench:
     def file_url(self, path):
         from urllib.parse import quote
 
-        relative = Path(path).resolve().relative_to(self.root)
-        return "/files/" + quote(str(relative), safe="/")
+        resolved = Path(path).resolve()
+        if resolved.is_relative_to(self.data):
+            relative = resolved.relative_to(self.data)
+            return "/data-files/" + quote(str(relative), safe="/")
+        if resolved.is_relative_to(self.root):
+            relative = resolved.relative_to(self.root)
+            return "/files/" + quote(str(relative), safe="/")
+        raise ValueError("Path is outside allowed workspace and data directories")
+
+    def resolve_file_url(self, url):
+        parsed_path = unquote(urlsplit(url).path)
+        if parsed_path.startswith("/data-files/"):
+            rel = parsed_path.removeprefix("/data-files/")
+            base = self.data
+        elif parsed_path.startswith("/files/"):
+            rel = parsed_path.removeprefix("/files/")
+            base = self.root
+        else:
+            return None
+        candidate = (base / rel).resolve()
+        if not candidate.is_relative_to(base):
+            return None
+        return candidate
+
+    def check_static_access(self, url_path):
+        """Return (status_code, resolved_path_or_None) for /files/ and /data-files/."""
+        parsed_path = unquote(urlsplit(url_path).path)
+        if parsed_path.startswith("/data-files/"):
+            rel = parsed_path.removeprefix("/data-files/")
+            base = self.data
+        elif parsed_path.startswith("/files/"):
+            rel = parsed_path.removeprefix("/files/")
+            base = self.root
+        else:
+            return (404, None)
+        candidate = (base / rel).resolve()
+        if not candidate.is_relative_to(base):
+            return (404, None)
+        rel_parts = candidate.relative_to(base).parts
+        if any(part.startswith(".") for part in rel_parts):
+            return (403, None)
+        uploads_dir = (self.data / "uploads").resolve()
+        if candidate == uploads_dir or candidate.is_relative_to(uploads_dir):
+            return (403, None)
+        if candidate.is_dir():
+            return (403, None)
+        return (200, candidate)
 
     def register_video(self, path):
         import cv2
@@ -467,7 +600,7 @@ class Workbench:
             else:
                 candidates = [
                     p for p in path.iterdir()
-                    if p.is_file() and p.suffix.lower() in {".mp4", ".webm", ".mov", ".mkv"}
+                    if p.is_file() and p.suffix.lower() in MEDIA_SUFFIXES
                 ]
                 if len(candidates) == 1:
                     path = candidates[0].resolve()
@@ -503,8 +636,26 @@ class Workbench:
                 raise ValueError(
                     "This recording is reserved for the frozen evaluation; development processing is disabled."
                 )
-        write(self.data / "videos" / (result["id"] + ".json"), result)
-        return result
+        with self.lock:
+            for existing_file in sorted(
+                (self.data / "videos").glob("*.json"),
+                key=lambda x: x.stat().st_mtime,
+            ):
+                try:
+                    existing = json.loads(existing_file.read_text())
+                    existing_path = Path(existing["path"]).resolve()
+                except (OSError, KeyError, TypeError, json.JSONDecodeError):
+                    continue
+                if (
+                    existing_path == path
+                    and existing.get("source_sha256") == result["source_sha256"]
+                    and existing.get("id")
+                ):
+                    result["id"] = existing["id"]
+                    write(self.data / "videos" / (result["id"] + ".json"), result)
+                    return result
+            write(self.data / "videos" / (result["id"] + ".json"), result)
+            return result
 
     def videos(self):
         job_names = {}
@@ -675,9 +826,12 @@ class Workbench:
                 (code_root / name).symlink_to(self.root / name, target_is_directory=True)
         line_path = self.path(self.profile["line_config"])
         line_config = json.loads(line_path.read_text())
-        line_config["tracker_config"] = str(
-            (line_path.parent / line_config["tracker_config"]).resolve()
-        )
+        tracker_source = (line_path.parent / line_config["tracker_config"]).resolve()
+        if tracker_source.is_relative_to(self.root):
+            snapshotted_tracker = code_root / tracker_source.relative_to(self.root)
+            if snapshotted_tracker.is_file():
+                tracker_source = snapshotted_tracker.resolve()
+        line_config["tracker_config"] = str(tracker_source)
         line_config["lines"] = [{**line_config["lines"][0], "endpoints_normalized": line}]
         match_path = self.path(self.profile["match_config"])
         match = json.loads(match_path.read_text())
@@ -823,6 +977,14 @@ class Workbench:
         try:
             for name in ["line.json", "match.json", "state.json", "colour.json"]:
                 shutil.copyfile(previous / name, output / name)
+            new_match = json.loads((output / "match.json").read_text())
+            if new_match.get("source_calibration_bundle"):
+                new_cal = output / "camera-calibration.json"
+                if not new_cal.is_file() and (previous / "camera-calibration.json").is_file():
+                    shutil.copyfile(previous / "camera-calibration.json", new_cal)
+                if new_cal.is_file():
+                    new_match["source_calibration_bundle"] = str(new_cal.resolve())
+                    write(output / "match.json", new_match)
             shutil.copytree(previous / "observations", output / "observations",symlinks=True)
             spec = json.loads((output / "spec.json").read_text())
             spec["reused_observations_from"] = identifier
@@ -868,9 +1030,10 @@ class Workbench:
         return self.job(new)
 
     def execute(self, identifier):
-        if identifier in self.cancelled:
-            self.update(identifier, state="cancelled", message="Cancelled before processing")
-            return
+        with self.lock:
+            if identifier in self.cancelled:
+                self.update(identifier, state="cancelled", message="Cancelled before processing")
+                return
         output = self.data / "jobs" / identifier
         spec = json.loads((output / "spec.json").read_text())
         if digest(spec["video"]) != spec["source_sha256"]:
@@ -893,12 +1056,18 @@ class Workbench:
                     identifier, state="failed", message="Missing runtime dependency: " + str(path)
                 )
                 return
+        runtime_env = dict(p.get("runtime_environment", {}))
+        existing_ld = os.environ.get("LD_LIBRARY_PATH", "")
+        configured_ld = runtime_env.pop("LD_LIBRARY_PATH", "")
         env = {
             **os.environ,
-            **p.get("runtime_environment", {}),
+            **runtime_env,
             "OPENBLAS_NUM_THREADS": "1",
             "OMP_NUM_THREADS": "1",
         }
+        ld_parts = [part for part in (configured_ld, existing_ld) if part]
+        if ld_parts:
+            env["LD_LIBRARY_PATH"] = os.pathsep.join(ld_parts)
         wrapper = str(self.root / "feasibility/scripts/python.sh")
         spec_path = str(output / "spec.json")
         observation = [
@@ -1008,8 +1177,9 @@ class Workbench:
         record = []
         try:
             for name, python, extra, command in stages:
-                if identifier in self.cancelled:
-                    raise InterruptedError("Cancelled")
+                with self.lock:
+                    if identifier in self.cancelled:
+                        raise InterruptedError("Cancelled")
                 self.update(
                     identifier,
                     state="running",
@@ -1045,21 +1215,32 @@ class Workbench:
                 if name in ("colour", "stone_colours"):
                     stage_env["HF_HUB_OFFLINE"] = "1"
                 with (output / (name + ".log")).open("w") as log:
-                    process = subprocess.Popen(
-                        command, cwd=code_root, env=stage_env, stdout=log, stderr=subprocess.STDOUT
-                    )
                     with self.lock:
+                        if identifier in self.cancelled:
+                            raise InterruptedError("Cancelled")
+                        process = subprocess.Popen(
+                            command,
+                            cwd=code_root,
+                            env=stage_env,
+                            stdout=log,
+                            stderr=subprocess.STDOUT,
+                            start_new_session=True,
+                        )
                         self.processes[identifier] = process
-                    code = process.wait()
-                    with self.lock:
-                        self.processes.pop(identifier, None)
+                    try:
+                        code = process.wait()
+                    finally:
+                        with self.lock:
+                            self.processes.pop(identifier, None)
                 stage.update(
                     state="done" if code == 0 else "failed",
                     exit_code=code,
                     wall_s=time.time() - stage_start,
                 )
                 write(output / "stages.json", record)
-                if identifier in self.cancelled:
+                with self.lock:
+                    cancelled = identifier in self.cancelled
+                if cancelled:
                     raise InterruptedError("Cancelled")
                 if code:
                     raise RuntimeError(name + " failed; see " + name + ".log")
@@ -1099,16 +1280,25 @@ class Workbench:
 
     def cancel(self, identifier):
         self.identifier(identifier)
-        if self.job(identifier)["externally_managed"]:
+        current = self.job(identifier)
+        if current["externally_managed"]:
             raise ValueError("This run is managed by another worker")
-        self.cancelled.add(identifier)
-        if self.job(identifier)["state"] == "queued":
-            self.update(identifier, state="cancelled", message="Cancelled before processing")
         with self.lock:
+            self.cancelled.add(identifier)
             process = self.processes.get(identifier)
-            if process:
-                process.terminate()
+            if process is None and current["state"] == "queued":
+                self.update(identifier, state="cancelled", message="Cancelled before processing")
+        if process is not None:
+            _terminate_process(process)
         return {"status": "cancellation_requested"}
+
+    def terminate_active_processes(self):
+        with self.lock:
+            active = list(self.processes.items())
+            for identifier, _ in active:
+                self.cancelled.add(identifier)
+        for _, process in active:
+            _terminate_process(process)
 
     def import_result(self, viewer, video, trajectory=None, name=None):
         viewer = self.path(viewer)
@@ -1348,18 +1538,46 @@ class Handler(VideoHandler):
         self.app = app
         SimpleHTTPRequestHandler.__init__(self, *args, directory=str(app.root), **kwargs)
 
+    def _origin_allowed(self):
+        origin = self.headers.get("Origin")
+        if origin is None:
+            return True
+        parsed_origin = urlsplit(origin)
+        if parsed_origin.scheme not in ("http", "https"):
+            return False
+        if parsed_origin.hostname not in ("127.0.0.1", "localhost"):
+            return False
+        origin_port = parsed_origin.port or (443 if parsed_origin.scheme == "https" else 80)
+        host_header = (self.headers.get("Host") or "").strip()
+        if host_header:
+            parsed_host = urlsplit("//" + host_header)
+            host_port = parsed_host.port or self.server.server_port
+            return (
+                parsed_origin.hostname == parsed_host.hostname
+                and origin_port == host_port
+            )
+        return origin_port == self.server.server_port
+
     def translate_path(self, path):
-        path = unquote(urlsplit(path).path)
-        if path.startswith("/media/"):
+        cache = getattr(self, "_resolved_paths", None)
+        if cache is not None and path in cache:
+            return cache[path]
+        clean = unquote(urlsplit(path).path)
+        result = str(self.app.data / "missing")
+        if clean.startswith("/media/"):
             try:
-                return str(self.app.playback_path(self.app.video(path.split("/")[2])))
+                parts = clean.split("/")
+                if len(parts) >= 3:
+                    result = str(self.app.playback_path(self.app.video(parts[2])))
             except (ValueError, FileNotFoundError):
-                return str(self.app.data / "missing")
-        if path.startswith("/files/"):
-            candidate = (self.app.root / path.removeprefix("/files/")).resolve()
-            if candidate.is_relative_to(self.app.root):
-                return str(candidate)
-        return str(self.app.data / "missing")
+                result = str(self.app.data / "missing")
+        elif clean.startswith(("/files/", "/data-files/")):
+            status, candidate = self.app.check_static_access(clean)
+            if status == 200 and candidate is not None:
+                result = str(candidate)
+        if cache is not None:
+            cache[path] = result
+        return result
 
     def end_headers(self):
         path = urlsplit(self.path).path
@@ -1369,7 +1587,24 @@ class Handler(VideoHandler):
             self.send_header("Cache-Control", "no-cache")
         super().end_headers()
 
+    def do_HEAD(self):
+        self._resolved_paths = {}
+        path = urlsplit(self.path).path
+        if path.startswith(("/files/", "/data-files/")):
+            status, _ = self.app.check_static_access(path)
+            if status == 403:
+                self.send_error(403, "Forbidden")
+                return
+            if status == 404:
+                self.send_error(404, "File not found")
+                return
+            return SimpleHTTPRequestHandler.do_HEAD(self)
+        if path.startswith("/media/"):
+            return SimpleHTTPRequestHandler.do_HEAD(self)
+        self.send_error(404, "Unknown endpoint")
+
     def do_GET(self):
+        self._resolved_paths = {}
         path = urlsplit(self.path).path
         try:
             if path == "/":
@@ -1407,9 +1642,13 @@ class Handler(VideoHandler):
                     }
                     return self.respond(200, logs)
                 return self.respond(200, self.app.job(identifier))
-            if path.startswith(("/files/", "/media/")):
-                target = Path(self.translate_path(self.path))
-                if path.startswith("/files/") and target.suffix == ".html" and target.is_file():
+            if path.startswith(("/files/", "/data-files/")):
+                status, target = self.app.check_static_access(path)
+                if status == 403:
+                    return self.send_error(403, "Forbidden")
+                if status == 404 or target is None:
+                    return self.send_error(404, "File not found")
+                if target.suffix == ".html" and target.is_file():
                     content = self.app.viewer_html(target)
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -1418,11 +1657,15 @@ class Handler(VideoHandler):
                     self.wfile.write(content)
                     return
                 return SimpleHTTPRequestHandler.do_GET(self)
+            if path.startswith("/media/"):
+                return SimpleHTTPRequestHandler.do_GET(self)
             return self.respond(404, {"error": "Unknown endpoint"})
         except (ValueError, KeyError, FileNotFoundError) as exc:
             return self.respond(400, {"error": str(exc)})
 
     def do_POST(self):
+        if not self._origin_allowed():
+            return self.respond(403, {"error": "Cross-origin POST rejected"})
         parsed = urlsplit(self.path)
         path = parsed.path
         try:
@@ -1430,18 +1673,23 @@ class Handler(VideoHandler):
             if path == "/api/upload":
                 if not 0 < size <= self.app.profile["max_upload_bytes"]:
                     raise ValueError("Empty video or upload exceeds configured limit")
-                name = Path(parse_qs(parsed.query).get("name", ["video.mp4"])[0]).name
-                name = re.sub(r"[^A-Za-z0-9._-]", "_", name)[:120]
+                raw_name = parse_qs(parsed.query).get("name", ["video.mp4"])[0]
+                name = _sanitize_upload_name(raw_name)
                 target = self.app.data / "uploads" / (uuid.uuid4().hex + "-" + name)
-                remaining = size
-                with target.open("wb") as stream:
-                    while remaining:
-                        chunk = self.rfile.read(min(1024 * 1024, remaining))
-                        if not chunk:
-                            raise ValueError("Incomplete upload")
-                        stream.write(chunk)
-                        remaining -= len(chunk)
-                return self.respond(201, self.app.register_video(target))
+                try:
+                    remaining = size
+                    with target.open("wb") as stream:
+                        while remaining:
+                            chunk = self.rfile.read(min(1024 * 1024, remaining))
+                            if not chunk:
+                                raise ValueError("Incomplete upload")
+                            stream.write(chunk)
+                            remaining -= len(chunk)
+                    registered = self.app.register_video(target)
+                except Exception:
+                    target.unlink(missing_ok=True)
+                    raise
+                return self.respond(201, registered)
             if not 0 < size <= 1024 * 1024:
                 raise ValueError("Invalid request size")
             request = json.loads(self.rfile.read(size))
@@ -1507,10 +1755,20 @@ def main():
                 if args.import_result:
                     if not args.video:parser.error("--import-result requires --video")
                     app.import_result(args.import_result,args.video,args.trajectory)
-                print(f"Curling workbench: http://127.0.0.1:{server.server_port}",flush=True)
-                try:server.serve_forever()
-                except KeyboardInterrupt:pass
-                finally:app.pool.shutdown(wait=False,cancel_futures=True)
+                print(f"Curling workbench: http://127.0.0.1:{server.server_port}", flush=True)
+
+                def _handle_sigterm(signum, frame):
+                    threading.Thread(target=server.shutdown, daemon=True).start()
+
+                previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+                try:
+                    server.serve_forever()
+                except KeyboardInterrupt:
+                    pass
+                finally:
+                    signal.signal(signal.SIGTERM, previous_sigterm)
+                    app.terminate_active_processes()
+                    app.pool.shutdown(wait=False, cancel_futures=True)
     except ValueError as exc:parser.error(str(exc))
 
 

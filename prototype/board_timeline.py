@@ -19,12 +19,27 @@ class BoardTimeline:
             raise ValueError('Board timeline must be strictly chronological')
         boards = {}
         for panel, board in state['boards'].items():
-            original = {s.get('tracker_id'): s for s in raw['boards'][panel]['stones']}
+            raw_stones = raw['boards'][panel]['stones']
+            original_by_tid = {
+                s['tracker_id']: s for s in raw_stones if s.get('tracker_id') is not None
+            }
+            untracked_by_pixel = {}
+            for s in raw_stones:
+                if s.get('tracker_id') is None:
+                    px = tuple(s['pixel']) if s.get('pixel') is not None else None
+                    untracked_by_pixel.setdefault(px, []).append(s)
             stones = []
             for s in board['stones']:
+                tid = s.get('tracker_id')
                 height = s.get('position_m') or [None, None]
-                plane = original.get(s['tracker_id'], {}).get('ice_plane_local_m') or [None, None]
-                stones.append([s['tracker_id'], *s['pixel'], *height, s['group'], *plane])
+                if tid is not None:
+                    raw_match = original_by_tid.get(tid, {})
+                else:
+                    px = tuple(s['pixel']) if s.get('pixel') is not None else None
+                    bucket = untracked_by_pixel.get(px)
+                    raw_match = bucket.pop(0) if bucket else {}
+                plane = raw_match.get('ice_plane_local_m') or [None, None]
+                stones.append([tid, *s['pixel'], *height, s.get('group'), *plane])
             boards[panel] = {
                 'stones': stones,
                 'detected_throw_score': ({k: v for k, v in board['detected_throw_score'].items()

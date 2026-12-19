@@ -12,10 +12,39 @@ def write(path, value):
     Path(path).write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
 
 
-def attach_event_colours(aggregate, *, track_colours_path, event_colours_path=None):
-    """Attach OpenCLIP track-level stone colours to every event (primary or promoted)."""
+def _lookup_track_colour(track_doc, panel, tid):
+    """Return ``(colour, status, unanimous)`` for one track, abstaining on exact ties."""
     from collections import Counter
 
+    unanimous = track_doc.get("tracks", {}).get(panel, {}).get(str(tid))
+    if unanimous is not None:
+        return unanimous, "track_colour_openclip", True
+    samps = [
+        r.get("prediction")
+        for r in track_doc.get("evidence", {}).get(panel, {}).get(str(tid), {}).get("samples", [])
+        if r.get("prediction")
+    ]
+    if not samps:
+        return None, None, None
+    counts = Counter(samps).most_common()
+    if len(counts) >= 2 and counts[0][1] == counts[1][1]:
+        return None, None, None
+    return counts[0][0], "track_colour_openclip_majority_disagreement", False
+
+
+def _segment_eligible_for_event_colour(seg, segments):
+    if seg.get("associated"):
+        return True
+    seg_id = str(seg.get("segment_id", ""))
+    if seg_id.endswith(":primary") or len(segments) == 1:
+        return True
+    if seg.get("role") != "receiving" and segments and seg is segments[0]:
+        return True
+    return False
+
+
+def attach_event_colours(aggregate, *, track_colours_path, event_colours_path=None):
+    """Attach OpenCLIP track-level stone colours to every event (primary or promoted)."""
     track_doc = (
         json.loads(Path(track_colours_path).read_text())
         if track_colours_path and Path(track_colours_path).exists()
@@ -31,30 +60,37 @@ def attach_event_colours(aggregate, *, track_colours_path, event_colours_path=No
     for event in aggregate.get("events", []):
         colour = None
         status = None
+        unanimous = None
+        segments = event.get("segments", [])
         if track_doc is not None:
-            # Prefer receiving segment colour (clean unobstructed stone view), then departure.
-            ordered_segs = sorted(
-                event.get("segments", []),
-                key=lambda s: 0 if s.get("role") == "receiving" else 1,
-            )
-            for seg in ordered_segs:
+            # First record each eligible segment's own track colour without overwriting
+            # a departure segment with a disagreeing receiving segment, and ignoring
+            # unassociated/ambiguous counterpart candidates.
+            eligible = [seg for seg in segments if _segment_eligible_for_event_colour(seg, segments)]
+            seg_colours = {}
+            for seg in eligible:
                 panel = seg.get("rink_panel") or (
                     "left" if seg.get("camera") == "left_split" else "right"
                 )
                 tid = seg.get("tracker_id")
                 if tid is None:
                     continue
-                colour = track_doc.get("tracks", {}).get(panel, {}).get(str(tid))
-                if colour is None:
-                    samps = [
-                        r.get("prediction")
-                        for r in track_doc.get("evidence", {}).get(panel, {}).get(str(tid), {}).get("samples", [])
-                        if r.get("prediction")
-                    ]
-                    if samps:
-                        colour = Counter(samps).most_common(1)[0][0]
-                if colour is not None:
-                    status = "track_colour_openclip"
+                seg_col, seg_status, seg_unanimous = _lookup_track_colour(track_doc, panel, tid)
+                if seg_col is not None:
+                    seg["colour"] = seg_col
+                    seg["colour_status"] = seg_status
+                    seg["colour_unanimous"] = seg_unanimous
+                    seg_colours[id(seg)] = (seg_col, seg_status, seg_unanimous)
+            # Prefer associated/primary receiving segment colour (clean unobstructed stone view),
+            # then eligible departure/other segment.
+            ordered_eligible = sorted(
+                eligible,
+                key=lambda s: 0 if s.get("role") == "receiving" else 1,
+            )
+            for seg in ordered_eligible:
+                found = seg_colours.get(id(seg))
+                if found is not None:
+                    colour, status, unanimous = found
                     break
         if colour is None and event["candidate_id"] in by_id:
             row = by_id[event["candidate_id"]]
@@ -64,8 +100,12 @@ def attach_event_colours(aggregate, *, track_colours_path, event_colours_path=No
         if colour is not None:
             event["colour"] = colour
             event["colour_status"] = status
-            for seg in event.get("segments", []):
-                if seg.get("role") == "departure":
+            if unanimous is not None:
+                event["colour_unanimous"] = unanimous
+            for seg in segments:
+                if not _segment_eligible_for_event_colour(seg, segments):
+                    continue
+                if seg.get("colour") is None:
                     seg["colour"] = colour
             attached += 1
     aggregate["event_colour"] = {
@@ -91,14 +131,16 @@ def assemble(spec):
     result.mkdir()
     config = json.loads(Path(spec["match_config"]).read_text())
     aggregate_path = result / "aggregate.json"
+    track_colours_path = output / "track-colours.json"
     build(spec["video"], run, aggregate_path, hog_y_by_panel=config["local_hog_y_m"],
-          track_colours=output / "track-colours.json")
+          track_colours=track_colours_path if track_colours_path.exists() else None)
     aggregate = json.loads(aggregate_path.read_text())
     attach_event_colours(
         aggregate,
-        track_colours_path=output / "track-colours.json",
+        track_colours_path=track_colours_path,
         event_colours_path=output / "event-colours.json",
     )
+    write(aggregate_path, aggregate)
     rink = annotate(enrich(aggregate, aggregate_path=aggregate_path))
     del aggregate
     rink_path = result / "aggregate-rink.json"
@@ -140,7 +182,8 @@ def assemble(spec):
         write(fragment_path,fragment_aggregate)
         render(fragment_path,Path(spec['video']),result/'camera-fragments',
                match_observations=run/'match-observations.jsonl',state_timeline=result/'state-timeline.json',
-               board_hz=1.,title='Unresolved camera tracks — event identity unknown')
+               board_hz=1.,title='Unresolved camera tracks — event identity unknown',
+               role_events=rink['events'])
 
 
 def boards(spec):
@@ -225,13 +268,33 @@ def finish(spec):
     throws = json.loads((result / "throws/effects.json").read_text())
     fragment_samples=[p for e in aggregate.get('unresolved_camera_fragments',[]) for s in e['segments'] for p in s.get('geometry_samples',[])]
     total_candidates = len(aggregate["events"])
+    agg_prov = aggregate.get("provenance") or {}
+    if "promoted_calibrated_receiving_crossings" in agg_prov:
+        promoted_receiving = agg_prov["promoted_calibrated_receiving_crossings"]
+    else:
+        promoted_receiving = sum(
+            1
+            for e in aggregate.get("events", [])
+            if e.get("event_source") == "calibrated_metric_hog_crossing"
+            and str(e.get("candidate_id", "")).startswith("M")
+        )
+    if "promoted_calibrated_departure_crossings" in agg_prov:
+        promoted_departure = agg_prov["promoted_calibrated_departure_crossings"]
+    else:
+        promoted_departure = sum(
+            1
+            for e in aggregate.get("events", [])
+            if e.get("event_source") == "calibrated_metric_hog_crossing"
+            and str(e.get("candidate_id", "")).startswith("D")
+        )
     summary = {
         "schema_version": "curling-product-result-v1",
         "development": True,
         "source_sha256": digest(spec["video"]),
         "event_candidates": total_candidates,
         "primary_pixel_line_events": len(events["events"]),
-        "promoted_calibrated_receiving_events": max(0, total_candidates - len(events["events"])),
+        "promoted_calibrated_receiving_events": promoted_receiving,
+        "promoted_calibrated_departure_events": promoted_departure,
         "post_throw_proposals": board["summary"]["review_proposals"],
         "unresolved_post_throw_candidates": total_candidates
         - board["summary"]["review_proposals"],
@@ -320,16 +383,29 @@ def finish(spec):
             flags=re.DOTALL,
         )
         path.write_text(text)
-    (
-        result / "index.html"
-    ).write_text("""<!doctype html><meta charset="utf-8"><title>Curling results</title>
+    nav_links = [
+        '<a href="throws/index.html" target="review">Throws</a>',
+        '<a href="trajectories/index.html" target="review">Trajectories</a>',
+        '<a href="boards/index.html" target="review">Stone observations</a>',
+    ]
+    if summary.get("unresolved_camera_fragments_viewer"):
+        nav_links.append(
+            '<a href="camera-fragments/index.html" target="review">Unresolved camera tracks</a>'
+        )
+    nav_links.append('<a href="summary.json">Result summary</a>')
+    if observation_summary.get("manual_calibration"):
+        nav_links.append(
+            '<a href="calibration/index.html">Source calibration evidence (explicit-calibration runs)</a>'
+        )
+    (result / "index.html").write_text(
+        """<!doctype html><meta charset="utf-8"><title>Curling results</title>
 <style>body{font:16px system-ui;margin:20px;color:#203641}a{color:#156777}iframe{width:100%;height:85vh;border:1px solid #d5e1e4}</style>
 <h1>Match review</h1><p>Source detections and estimated trajectories. Positions depend on calibration; tracking gaps and provisional camera links remain visible.</p>
-<p><a href="throws/index.html" target="review">Throws</a> · <a href="trajectories/index.html" target="review">Trajectories</a> · <a href="boards/index.html" target="review">Stone observations</a> · <a href="summary.json">Result summary</a> · <a href="calibration/index.html">Source calibration evidence (explicit-calibration runs)</a></p>
-<iframe name="review" title="Synchronized match review" src="throws/index.html"></iframe>""")
-    if not observation_summary.get('manual_calibration'):
-        page=result/'index.html'
-        page.write_text(page.read_text().replace(' · <a href="calibration/index.html">Source calibration evidence (explicit-calibration runs)</a>', ''))
+<p>"""
+        + " · ".join(nav_links)
+        + """</p>
+<iframe name="review" title="Synchronized match review" src="throws/index.html"></iframe>"""
+    )
     return summary
 
 

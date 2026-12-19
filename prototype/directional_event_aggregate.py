@@ -9,7 +9,14 @@ import copy
 import json
 from pathlib import Path
 import numpy as np
-from prototype.body_localization import BODY_CENTRE_HEIGHT_M, conditional_camera, height_correct, project
+from prototype.body_localization import (
+    BODY_CENTRE_HEIGHT_M,
+    conditional_camera,
+    feature_heights,
+    height_correct,
+    project,
+    transported_reference_camera,
+)
 from prototype.detection_cache import digest
 from prototype.learned_event_aggregate import assemble
 from prototype.camera_motion_role import ROLE_LOOKAROUND_S, recover_missing_role, role_for_event
@@ -30,10 +37,107 @@ from prototype.directional_handoff import (
 SAME_CROSSING_TOLERANCE_S = 15.0
 
 
-def _cached_camera_prior(H_np, region, cache_key, camera_cache):
+def _load_backfill_context(run_dir):
+    """Load configured body-centre height and calibration bundle records if present."""
+    stone_height_m = BODY_CENTRE_HEIGHT_M
+    calibration_records = {}
+    protocol_path = Path(run_dir) / 'match-observation-protocol.json'
+    bundle_candidates = []
+    if protocol_path.is_file():
+        try:
+            protocol = json.loads(protocol_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            protocol = {}
+        cfg = protocol.get('config') or {}
+        if cfg.get('feature_heights_m') is not None:
+            try:
+                stone_height_m = feature_heights(cfg['feature_heights_m'])['body_box_center']
+            except ValueError:
+                pass
+        bundle_cfg = cfg.get('source_calibration_bundle')
+        if bundle_cfg:
+            bundle_candidates.append(Path(bundle_cfg))
+            bundle_candidates.append(Path(run_dir) / bundle_cfg)
+    bundle_candidates.extend([
+        Path(run_dir) / 'camera-calibration.json',
+        Path(run_dir).parent / 'camera-calibration.json',
+    ])
+    for candidate in bundle_candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            bundle = json.loads(candidate.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        calibrations = bundle.get('calibrations')
+        if not isinstance(calibrations, list):
+            continue
+        per_panel = {'left': [], 'right': []}
+        for asset in calibrations:
+            cal_id = asset.get('id')
+            for panel, record in (asset.get('panels') or {}).items():
+                if panel not in ('left', 'right') or not isinstance(record, dict):
+                    continue
+                calibration_records[(cal_id, panel)] = record
+                per_panel[panel].append(record)
+        for panel, recs in per_panel.items():
+            if len(recs) == 1:
+                calibration_records[(None, panel)] = recs[0]
+        break
+    return stone_height_m, calibration_records
+
+
+def _point_supported_for_backfill(cal_record, current_H, normalized_pixel):
+    if not cal_record:
+        return True, 'supported'
+    if cal_record.get('projection_scope') in ('perspective_constrained', 'operator_template_alignment'):
+        return True, 'supported'
+    hull_raw = cal_record.get('image_hull_normalized')
+    ref_H_raw = cal_record.get('H_normalized_source_to_local_m')
+    if not hull_raw or ref_H_raw is None:
+        return True, 'supported'
+    import cv2
+    try:
+        reference_H = np.asarray(ref_H_raw, dtype=float)
+        current_to_anchor = np.linalg.inv(reference_H) @ current_H
+        p = project(current_to_anchor, [normalized_pixel])[0] / [640.0, 360.0]
+        hull = np.asarray(hull_raw, np.float32)
+        inside = cv2.pointPolygonTest(hull, tuple(map(float, p)), False) >= 0
+    except (ValueError, np.linalg.LinAlgError, FloatingPointError):
+        return False, 'outside_calibrated_region'
+    return inside, 'supported' if inside else 'outside_calibrated_region'
+
+
+def _cached_camera_prior(H_np, region, cache_key, camera_cache, *, cal_record=None):
     if cache_key in camera_cache:
         return camera_cache[cache_key]
     try:
+        if cal_record is not None and cal_record.get('H_normalized_source_to_local_m') is not None:
+            reference_H = np.asarray(cal_record['H_normalized_source_to_local_m'], dtype=float)
+            image_alignment = np.linalg.inv(H_np) @ reference_H
+            if cal_record.get('camera_model'):
+                model = cal_record['camera_model']
+                P = image_alignment @ np.asarray(
+                    model['projection_xyz_up_to_normalized_source'], dtype=float
+                )
+                prior = {
+                    'camera': {'plane': P[:, [0, 1, 3]], 'vertical': P[:, 2]},
+                    'diagnostic': {
+                        'status': 'fitted_physical_camera',
+                        'camera_centre_m': model['camera_centre_m'],
+                        'orthogonality_residual': model['orthogonality_residual'],
+                        'physical_accuracy_validated': False,
+                        'assumptions': model['assumptions'],
+                        'temporal_model': (
+                            'One fitted static camera, transported only through '
+                            'verified source-image registration.'
+                        ),
+                    },
+                }
+            else:
+                prior = transported_reference_camera(reference_H, H_np, region)
+            camera_cache[cache_key] = prior
+            return prior
         camera, diagnostic = conditional_camera(H_np, region)
         if camera is None:
             camera_cache[cache_key] = None
@@ -63,17 +167,27 @@ def _build_registered_index(row_iter):
     }
 
 
-def _backfill_row(row, index, source_size_px, *, max_gap_s=15.0, camera_cache=None):
+def _backfill_row(
+    row,
+    index,
+    source_size_px,
+    *,
+    max_gap_s=15.0,
+    camera_cache=None,
+    stone_height_m=BODY_CENTRE_HEIGHT_M,
+    calibration_records=None,
+):
     width, height = source_size_px
     t = row['time_s']
     cache = camera_cache if camera_cache is not None else {}
+    cal_map = calibration_records or {}
     boards = row.get('boards') or {}
     for panel in ('left', 'right'):
         board = boards.get(panel)
         if not board or board.get('homography_normalized_pixels_to_local_metres') is not None:
             continue
         reg = board.get('registration') or {}
-        if reg.get('status') not in ('geometry_skipped_inactive_interval', 'alignment_unverified'):
+        if reg.get('status') != 'geometry_skipped_inactive_interval':
             continue
         panel_index = index[panel]
         times = panel_index['times']
@@ -100,11 +214,18 @@ def _backfill_row(row, index, source_size_px, *, max_gap_s=15.0, camera_cache=No
                 best = cand
         if best is None:
             continue
-        nearest_t, H_np, _cal_id = best
+        nearest_t, H_np, cal_id = best
+        cal_record = cal_map.get((cal_id, panel)) or cal_map.get((None, panel))
         board['homography_normalized_pixels_to_local_metres'] = H_np.tolist()
-        board['registration'] = {**reg, 'backfilled_from_time_s': nearest_t}
+        board['registration'] = {
+            **reg,
+            'backfilled_from_time_s': nearest_t,
+            'geometry_backfilled': True,
+        }
         region = (0, 0, 320, 360) if panel == 'left' else (320, 0, 640, 360)
-        prior = _cached_camera_prior(H_np, region, (panel, nearest_t), cache)
+        prior = _cached_camera_prior(
+            H_np, region, (panel, nearest_t, cal_id), cache, cal_record=cal_record
+        )
         if prior is None:
             continue
         for stone in board.get('stones', []):
@@ -116,32 +237,58 @@ def _backfill_row(row, index, source_size_px, *, max_gap_s=15.0, camera_cache=No
                 [stone['pixel'][0] * 640.0 / width, stone['pixel'][1] * 360.0 / height],
                 dtype=float,
             )
+            supported, support_status = _point_supported_for_backfill(cal_record, H_np, px)
+            if not supported:
+                stone['height_correction'] = {
+                    'status': support_status,
+                    'reason': 'Point outside the explicitly supported image region',
+                    'backfilled_from_nearest_registered_frame_s': nearest_t,
+                    'geometry_backfilled': True,
+                }
+                continue
             try:
                 raw = project(H_np, [px])[0]
-                q = height_correct(prior['camera'], px, BODY_CENTRE_HEIGHT_M)
+                q = height_correct(prior['camera'], px, stone_height_m)
             except (ValueError, np.linalg.LinAlgError, FloatingPointError):
                 continue
             if q is not None and np.isfinite(q).all():
                 raw_list = raw.tolist() if raw is not None and np.isfinite(raw).all() else None
                 stone['ice_plane_local_m'] = raw_list
                 stone['height_adjusted_local_m'] = q.tolist()
+                stone['geometry_backfilled'] = True
                 stone['height_correction'] = {
                     'status': 'conditional_height_corrected',
-                    'height_m': BODY_CENTRE_HEIGHT_M,
+                    'height_m': stone_height_m,
                     'uncorrected_position_m': raw_list,
                     'camera': prior['diagnostic'],
                     'backfilled_from_nearest_registered_frame_s': nearest_t,
+                    'geometry_backfilled': True,
                 }
     return row
 
 
-def backfill_stationary_panel_geometry(rows, source_size_px, *, max_gap_s=15.0):
-    """Project skipped/unverified stationary-panel detections using the nearest verified homography."""
+def backfill_stationary_panel_geometry(
+    rows,
+    source_size_px,
+    *,
+    max_gap_s=15.0,
+    stone_height_m=BODY_CENTRE_HEIGHT_M,
+    calibration_records=None,
+):
+    """Project skipped stationary-panel detections using the nearest verified homography."""
     rows = list(rows)
     index = _build_registered_index(rows)
     camera_cache = {}
     for row in rows:
-        _backfill_row(row, index, source_size_px, max_gap_s=max_gap_s, camera_cache=camera_cache)
+        _backfill_row(
+            row,
+            index,
+            source_size_px,
+            max_gap_s=max_gap_s,
+            camera_cache=camera_cache,
+            stone_height_m=stone_height_m,
+            calibration_records=calibration_records,
+        )
     return rows
 
 
@@ -229,11 +376,26 @@ def retain_camera_crossings(crossings, events, hypotheses, output_events):
         linked=[e['candidate_id'] for e in output_events if e.get('cross_view_links') and
                 e['candidate_id'] in candidates and
                 hypotheses[e['candidate_id']].get('selected_counterpart_id', crossing['id']) == crossing['id']]
+        if primary:
+            assoc_status = 'primary_track_observation'
+        elif len(linked) == 1:
+            h_linked = hypotheses[linked[0]]
+            h_status = h_linked.get('status')
+            if h_status in (
+                'provisional_unique_colour_match',
+                'provisional_unique_receiving_approach_short_of_hog',
+                'provisional_unique_post_hog_departure',
+            ):
+                assoc_status = h_status
+            elif h_linked.get('selected_counterpart_id'):
+                assoc_status = 'provisional_unique_colour_match'
+            else:
+                assoc_status = 'provisional_unique_temporal_link'
+        else:
+            assoc_status = 'unresolved_or_ambiguous'
         result.append({**crossing,'primary_track_event_ids':primary,'candidate_event_ids':candidates,
                        'provisional_link_event_ids':linked,
-                       'association_status':'primary_track_observation' if primary else
-                          'provisional_unique_colour_match' if len(linked)==1 and hypotheses[linked[0]].get('selected_counterpart_id') else
-                          'provisional_unique_temporal_link' if len(linked)==1 else 'unresolved_or_ambiguous',
+                       'association_status':assoc_status,
                        'physical_identity_verified':False,'physical_delivery_verified':False})
     return result
 
@@ -392,10 +554,18 @@ def build(video, run_dir, output, *, hog_y_by_panel, track_colours=None):
         with (run_dir/name).open() as stream:
             for line in stream:yield json.loads(line)
     board_index=_build_registered_index(rows('match-observations.jsonl'))
+    stone_height_m, calibration_records = _load_backfill_context(run_dir)
     camera_cache={}
     def backfilled_rows():
         for row in rows('match-observations.jsonl'):
-            yield _backfill_row(row,board_index,(width,height),camera_cache=camera_cache)
+            yield _backfill_row(
+                row,
+                board_index,
+                (width, height),
+                camera_cache=camera_cache,
+                stone_height_m=stone_height_m,
+                calibration_records=calibration_records,
+            )
     wanted_times={o['time_s'] for e in events['events'] for o in e['observations']}
     role_rows=[]
     ordered = sorted(events['events'], key=lambda e:e['crossing_time_s'])
@@ -468,7 +638,9 @@ def build(video, run_dir, output, *, hog_y_by_panel, track_colours=None):
     metric = sorted(metric + short_approaches + post_hog_deps, key=lambda e: e['crossing_time_s'])
     extras=[]
     for crossing in metric:
-        a,b=crossing['observations'];fraction=(crossing['crossing_time_s']-a['time_s'])/(b['time_s']-a['time_s'])
+        a,b=crossing['observations']
+        span = b['time_s'] - a['time_s']
+        fraction = (crossing['crossing_time_s'] - a['time_s']) / span if span > 0 else 0.0
         pixel=[a['pixel'][i]+fraction*(b['pixel'][i]-a['pixel'][i]) for i in range(2)]
         extras.append({**crossing,'metric_crossing_point_normalized':crossing['crossing_point_normalized'],
                        'crossing_point_normalized':[pixel[0]/width,pixel[1]/height]})
@@ -476,7 +648,12 @@ def build(video, run_dir, output, *, hog_y_by_panel, track_colours=None):
                  backfilled_rows(),[width,height])
     by_id={e['candidate_id']:e for e in raw['events']};output_events=[]
     metric_keys={(c['panel'], c['track_id']) for c in metric}
-    for event in working_events:
+    for idx, event in enumerate(working_events):
+        next_event_t = (
+            working_events[idx + 1]['crossing_time_s']
+            if idx + 1 < len(working_events)
+            else events['source_interval_s'][1]
+        )
         result=by_id[event['id']];primary=result['segments'][0];role=roles[event['id']];hypothesis=handoffs[event['id']]
         primary.update(role=role['role'],role_status=role['status'],role_evidence=role)
         if event.get('source') == 'calibrated_metric_hog_crossing':
@@ -485,9 +662,12 @@ def build(video, run_dir, output, *, hog_y_by_panel, track_colours=None):
         for candidate in hypothesis['candidates']:
             if candidate['id'] != hypothesis.get('selected_counterpart_id', candidate['id']):
                 continue
-            clip_interval = hypothesis['interval_s']
-            if candidate['role'] == 'departure' and clip_interval:
-                clip_interval = [max(clip_interval[0], candidate['crossing_time_s'] - 15.0), clip_interval[1]]
+            clip_interval = list(hypothesis['interval_s']) if hypothesis.get('interval_s') else None
+            if clip_interval:
+                if candidate['role'] == 'departure':
+                    clip_interval = [max(clip_interval[0], candidate['crossing_time_s'] - 15.0), clip_interval[1]]
+                elif candidate['role'] == 'receiving':
+                    clip_interval = [clip_interval[0], max(clip_interval[1], next_event_t)]
             other=clip_segment(by_id[candidate['id']]['segments'][0],clip_interval,events['sample_step_frames'])
             other.update(segment_id=event['id']+':'+candidate['role']+':'+str(candidate['track_id']),
                          role=candidate['role'],role_status='observed_metric_hog_crossing_role_hypothesis',
@@ -542,6 +722,7 @@ def build(video, run_dir, output, *, hog_y_by_panel, track_colours=None):
                 'match_observation_run':str(run_dir.resolve()),'local_hog_y_m':hog_y_by_panel,
                 'primary_pixel_line_events':len(events['events']),
                 'promoted_calibrated_receiving_crossings':len(promoted),
+                'promoted_calibrated_departure_crossings':len(departure_promoted),
                 'filtered_short_unconfirmed_pixel_line_flickers':filtered_flickers}}
     if track_colours is not None:
         result['provenance']['track_colours_sha256'] = digest(track_colours)

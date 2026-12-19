@@ -58,3 +58,41 @@ def test_a_registered_row_missing_the_stone_still_raises():
     with pytest.raises(ValueError,match='no unique matching board observation'):
         assemble(e,raw,boards,[640,360])
 
+
+def test_reused_tracker_id_is_clipped_to_contiguous_episode_and_filters_frozen():
+    """Reused tracker IDs separated by >30s stay in separate episodes with scoped frozen intervals."""
+    point=[160.,72.]
+    events={'events':[
+        {'id':'E1','track_id':7,'crossing_time_s':10.5,'crossing_point_normalized':[.25,.2]},
+        {'id':'E2','track_id':7,'crossing_time_s':500.5,'crossing_point_normalized':[.25,.2]},
+    ],'sample_step_frames':1,'source_interval_s':[0.,600.],'source_sha256':'source'}
+    raw=[];boards=[]
+    # Episode 1: t=10.0, 11.0 (frozen), 12.0. Episode 2: t=500.0, 501.0 (frozen), 502.0.
+    schedule=[
+        (10.0, False, None),
+        (11.0, True, [10.5, 11.5]),
+        (12.0, False, None),
+        (500.0, False, None),
+        (501.0, True, [500.5, 501.5]),
+        (502.0, False, None),
+    ]
+    for idx,(t,frozen,iv) in enumerate(schedule):
+        obs={'track_id':7,'pixel':point,'point_normalized':[.25,.2],'confidence':.9}
+        raw.append({'frame_index':idx,'time_s':t,'tracked_observations':[obs]})
+        if frozen:
+            left={'stones':[],'registration':{'status':'panel_frozen','frozen_interval_s':iv},
+                  'homography_normalized_pixels_to_local_metres':None}
+        else:
+            left={'stones':[{'tracker_id':7,'pixel':point,'ice_plane_local_m':[0,1],'height_adjusted_local_m':[0,1]}],
+                  'registration':{'status':'fixture'},'homography_normalized_pixels_to_local_metres':[[1,0,0],[0,1,0],[0,0,1]]}
+        boards.append({'frame_index':idx,'time_s':t,'boards':{'left':left,'right':{'stones':[]}}})
+    r=assemble(events,raw,boards,[640,360])
+    s1=r['events'][0]['segments'][0]
+    s2=r['events'][1]['segments'][0]
+    assert [p['time_s'] for p in s1['pixel_points']]==[10.0,12.0]
+    assert s1['frozen_panel_excluded_points']==1
+    assert s1['frozen_panel_excluded_interval_s']==[[10.5,11.5]]
+    assert [p['time_s'] for p in s2['pixel_points']]==[500.0,502.0]
+    assert s2['frozen_panel_excluded_points']==1
+    assert s2['frozen_panel_excluded_interval_s']==[[500.5,501.5]]
+

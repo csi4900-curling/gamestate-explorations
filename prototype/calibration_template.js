@@ -87,8 +87,12 @@ window.CalibrationTemplate=(()=>{
   return {defaults,camera,lines,draw,fromRecord,handles,visibleHandles,edit,
    directDefaults,directFromTemplate,directHandles,directEdit,drawDirect};
  function directDefaults(panel){
-  const cx=panel==='left'?480:1440,s=panel==='left'?-1:1;
-  return {left:[cx-170,560],right:[cx+170,560],play:[cx,560+s*70],behind:[cx,560-s*70],hog:[cx,560+s*220]};
+  if(panel==='right'){
+   const cx=1440;
+   return {left:[cx-150,540],right:[cx+150,540],play:[cx,576],behind:[cx,508],hog:[cx,690]};
+  }
+  const cx=480;
+  return {left:[cx-170,560],right:[cx+170,560],play:[cx,495],behind:[cx,635],hog:[cx,360]};
  }
  function projectHogOnCentreLine(pt,behind,play){
   const dx=play[0]-behind[0],dy=play[1]-behind[1],len2=dx*dx+dy*dy;
@@ -155,7 +159,7 @@ window.CalibrationTemplate=(()=>{
   for(const r of rows)for(let i=0;i<8;i++){Atb[i]+=r[i]*r[8];for(let j=0;j<8;j++)AtA[i][j]+=r[i]*r[j]}
   const sol=solve8(AtA,Atb);if(!sol)return null;
   const H=[[sol[0],sol[1],sol[2]],[sol[3],sol[4],sol[5]],[sol[6],sol[7],1]];
-  return ([X,Y])=>{const w=H[2][0]*X+H[2][1]*Y+H[2][2];if(Math.abs(w)<1e-6)return null;return [(H[0][0]*X+H[0][1]*Y+H[0][2])/w,(H[1][0]*X+H[1][1]*Y+H[1][2])/w]};
+  return ([X,Y])=>{const w=H[2][0]*X+H[2][1]*Y+H[2][2];if(w<=1e-6)return null;return [(H[0][0]*X+H[0][1]*Y+H[0][2])/w,(H[1][0]*X+H[1][1]*Y+H[1][2])/w]};
  }
  function directHandles(h){
   return [['left','Left ring',h.left],['right','Right ring',h.right],['play','Play ring',h.play],['behind','Back ring',h.behind],['hog','Hog line',h.hog]].map(([id,label,pixel])=>({id,label,pixel}));

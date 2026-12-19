@@ -223,3 +223,200 @@ def test_window_merging_and_membership():
     assert not _in_windows(25.0, w)
     assert _in_windows(60.0, w)
 
+
+def test_aux_line_liang_barsky_clipping_and_behind_camera_rejection():
+    from prototype.learned_event_pipeline import _clip_segment_2d, _project_aux_hog_line
+
+    # Diagonal line from (0.1, -0.5) to (0.4, 0.5) crosses y=0 at x=0.25 (NOT clamped to x=0.1!).
+    clipped = _clip_segment_2d((0.1, -0.5), (0.4, 0.5), 0.0, 0.0, 0.5, 1.0)
+    assert clipped is not None
+    assert clipped[0] == pytest.approx([0.25, 0.0])
+    assert clipped[1] == pytest.approx([0.4, 0.5])
+
+    # Segment completely outside y bounds returns None instead of clamping to y=0.
+    assert _clip_segment_2d((0.1, -0.5), (0.4, -0.2), 0.0, 0.0, 0.5, 1.0) is None
+
+    # Projection with v[2] <= 0 (behind camera) must return None.
+    Hinv_behind = np.array([[100.0, 0.0, 160.0], [0.0, 100.0, 180.0], [0.0, -1.0, 1.0]])
+    H_behind = np.linalg.inv(Hinv_behind)
+    assert _project_aux_hog_line(H_behind, 6.401, 'left') is None
+
+
+def test_seek_capture_steps_forward_from_keyframe_and_rejects_closed_or_shifted():
+    from prototype.learned_event_pipeline import _seek_capture
+
+    class FakeCap:
+        def __init__(self, opened=True, land=0, fail_grab=False):
+            self._opened = opened
+            self._land = land
+            self._fail_grab = fail_grab
+            self.pos = 0
+            self.grabs = 0
+
+        def isOpened(self):
+            return self._opened
+
+        def set(self, _prop, _target):
+            self.pos = self._land
+
+        def get(self, _prop):
+            return self.pos
+
+        def grab(self):
+            if self._fail_grab:
+                return False
+            self.pos += 1
+            self.grabs += 1
+            return True
+
+    with pytest.raises(RuntimeError, match='Cannot open'):
+        _seek_capture(FakeCap(opened=False), 10, 'probe')
+
+    cap_ok = FakeCap(opened=True, land=6)
+    _seek_capture(cap_ok, 10, 'probe')
+    assert cap_ok.pos == 10 and cap_ok.grabs == 4
+
+    with pytest.raises(RuntimeError, match='seek mismatch'):
+        _seek_capture(FakeCap(opened=True, land=12), 10, 'probe')
+
+
+def test_pipeline_progress_separation_code_hashes_cache_miss_and_failure_json(tmp_path, monkeypatch):
+    import json
+    import sys
+    import types
+    import cv2
+    from prototype import detection_cache, frozen_panel, learned_event_pipeline, match_observation
+
+    video = tmp_path / 'match.mp4'
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*'mp4v'), 10.0, (160, 120))
+    for i in range(10):
+        writer.write(np.full((120, 160, 3), 30 + i * 5, dtype=np.uint8))
+    writer.release()
+
+    tracker_yaml = tmp_path / 'bytetrack.yaml'
+    tracker_yaml.write_text('tracker_type: bytetrack\ntrack_low_thresh: 0.2\n')
+    line_cfg = tmp_path / 'lines.json'
+    line_cfg.write_text(json.dumps({
+        'schema_version': 'stone-line-events-v1',
+        'sample_hz': 10.0,
+        'detector_confidence': 0.1,
+        'tracker_config': 'bytetrack.yaml',
+        'lines': [{'id': 'gate', 'endpoints_normalized': [[0.1, 0.5], [0.4, 0.5]],
+                   'direction': 'both', 'deadband_normalized': 0}],
+    }))
+    match_cfg = tmp_path / 'match.json'
+    match_cfg.write_text(json.dumps({'geometry_mode': 'test_stub'}))
+
+    fake_ultralytics = types.ModuleType('ultralytics')
+    fake_ultralytics.__version__ = '0.0-fake'
+    fake_trackers = types.ModuleType('ultralytics.trackers')
+    fake_bt = types.ModuleType('ultralytics.trackers.byte_tracker')
+    fake_engine = types.ModuleType('ultralytics.engine')
+    fake_results = types.ModuleType('ultralytics.engine.results')
+    fake_utils = types.ModuleType('ultralytics.utils')
+
+    class FakeTracker:
+        def __init__(self, _ns):
+            pass
+
+        def update(self, _boxes):
+            return []
+
+    class FakeBoxes:
+        def __init__(self, boxes, shape):
+            self.boxes = boxes
+
+    class FakeYAML:
+        @staticmethod
+        def load(_path):
+            return {'tracker_type': 'bytetrack', 'track_low_thresh': 0.2}
+
+    fake_bt.BYTETracker = FakeTracker
+    fake_results.Boxes = FakeBoxes
+    fake_utils.YAML = FakeYAML
+
+    class FakeDetector:
+        def __init__(self, *args, **kwargs):
+            self.provenance = {'backend': 'fake', 'classes': {0: 'stone'}}
+
+        def detect(self, frame, *, confidence=0.25):
+            return {'detections': [], 'wall_seconds': 0.001, 'upstream_speed_ms': {}}
+
+    class FakeObserver:
+        def __init__(self, _cfg, out_dir):
+            self.config = {}
+            self.geometry = None
+            self.next_score = None
+            self.geometry_s = 0.0
+            self.closed = False
+
+        def observe(self, frame, row, *, write_stream=True, run_ocr=True):
+            return {'time_s': row['time_s'], 'frame_index': row['frame_index']}
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(learned_event_pipeline, 'StoneDetector', FakeDetector)
+    monkeypatch.setattr(frozen_panel, 'scan', lambda _v: {'samples': 1, 'panels': {'left': {'frozen_intervals': []}, 'right': {'frozen_intervals': []}}})
+    monkeypatch.setattr(match_observation, 'MatchObserver', FakeObserver)
+
+    modules_patch = {
+        'ultralytics': fake_ultralytics,
+        'ultralytics.trackers': fake_trackers,
+        'ultralytics.trackers.byte_tracker': fake_bt,
+        'ultralytics.engine': fake_engine,
+        'ultralytics.engine.results': fake_results,
+        'ultralytics.utils': fake_utils,
+    }
+    monkeypatch.setitem(sys.modules, 'ultralytics', fake_ultralytics)
+    for k, v in modules_patch.items():
+        monkeypatch.setitem(sys.modules, k, v)
+
+    out1 = tmp_path / 'run1'
+    learned_event_pipeline.run(
+        video, out1, line_cfg, tmp_path / 'ckpt.pt',
+        start=0.0, end=0.5, source_id='test', match_state_config=match_cfg,
+    )
+    protocol = json.loads((out1 / 'protocol.json').read_text())
+    assert 'frozen_panel.py' in protocol['code_sha256']
+    assert 'directional_handoff.py' in protocol['code_sha256']
+    progress = json.loads((out1 / 'progress.json').read_text())
+    assert progress['phase'] == 'detection'
+    assert progress['detection_complete'] is True
+    assert progress['samples'] == 5
+    geo_progress = json.loads((out1 / 'geometry_progress.json').read_text())
+    assert geo_progress['phase'] == 'geometry'
+    assert geo_progress['samples'] == 5
+    # Committed prefix verification succeeds cleanly on finalized progress.json.
+    verified = detection_cache.verify_committed_prefix(out1)
+    assert verified['verified_sampled_frames'] == 5
+
+    # Full (non-prefix) cache miss raises ValueError and records failure.json.
+    out_miss = tmp_path / 'run_cache_miss'
+    with pytest.raises(ValueError, match='Full detection cache missed requested frame'):
+        learned_event_pipeline.run(
+            video, out_miss, line_cfg, tmp_path / 'ckpt.pt',
+            start=0.0, end=0.8, source_id='test', detection_cache=out1,
+        )
+    failure = json.loads((out_miss / 'failure.json').read_text())
+    assert failure['status'] == 'failed'
+    assert 'Full detection cache missed' in failure['error']
+
+    # Startup failure inside MatchObserver writes failure.json and does not get masked by cache.close().
+    class FailingObserver:
+        def __init__(self, _cfg, _out):
+            raise RuntimeError('observer startup boom')
+
+    monkeypatch.setattr(match_observation, 'MatchObserver', FailingObserver)
+    orig_close = detection_cache.DetectionCache.close
+    monkeypatch.setattr(detection_cache.DetectionCache, 'close', lambda self: (_ for _ in ()).throw(ValueError('close boom')))
+    out_fail = tmp_path / 'run_startup_fail'
+    with pytest.raises(RuntimeError, match='observer startup boom'):
+        learned_event_pipeline.run(
+            video, out_fail, line_cfg, tmp_path / 'ckpt.pt',
+            start=0.0, end=0.5, source_id='test', match_state_config=match_cfg, detection_cache=out1,
+        )
+    monkeypatch.setattr(detection_cache.DetectionCache, 'close', orig_close)
+    fail_json = json.loads((out_fail / 'failure.json').read_text())
+    assert 'observer startup boom' in fail_json['error']
+

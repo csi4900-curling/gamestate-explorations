@@ -5,10 +5,30 @@ from pathlib import Path
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
-from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
+REQUIRED_FILES = [
+    "validation/unseen-end/annotate.html",
+    "prototype/sources/canada-korea-2024-360p.mp4",
+]
+missing_files = [p for p in REQUIRED_FILES if not (ROOT / p).is_file()]
+if missing_files:
+    sys.stderr.write(
+        "scripts/check_unseen_annotation.py requires archived pre-consolidation "
+        "annotation/practice assets (git history through commit 1e6c5e8). Missing: "
+        + ", ".join(missing_files)
+        + "\n"
+    )
+    raise SystemExit(2)
+try:
+    from playwright.sync_api import sync_playwright
+except ModuleNotFoundError:
+    sys.stderr.write(
+        "scripts/check_unseen_annotation.py requires playwright (install requirements-dev.txt).\n"
+    )
+    raise SystemExit(2) from None
 with tempfile.TemporaryDirectory(prefix="curling-annotation-check-") as temporary:
     folder = Path(temporary)
     video = folder / "synthetic.mp4"

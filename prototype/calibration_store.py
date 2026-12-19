@@ -12,7 +12,11 @@ import importlib.metadata
 import cv2
 import numpy as np
 
-from prototype.rink_calibration import SCHEMA, POLICY, digest, fit_panel, landmarks, marking_types, validate_interval, verify_sealed_panel
+from prototype.rink_calibration import (
+    SCHEMA, POLICY, digest, evidence_digest, fit_panel, landmarks,
+    marking_types, record_digest, validate_interval, verify_sealed_panel,
+    verify_sealed_record,
+)
 
 
 def write(path, value):
@@ -111,6 +115,8 @@ class CalibrationStore:
                 fitted['reference_pose_support']=pose
                 if not supported:
                     fitted['status']='rejected';fitted['reasons'].append('Choose a clearer frame with distributed static image features; camera reuse cannot be verified from this reference')
+                    if 'evidence_sha256' in fitted:
+                        fitted['evidence_sha256']=evidence_digest(fitted)
             fitted['frame'] = frame
             result['panels'][panel] = fitted
             if fitted['status'] != 'checks_passed':
@@ -131,7 +137,9 @@ class CalibrationStore:
         preview = json.loads((self.root/'previews'/(preview_id+'.json')).read_text())
         if preview['status'] != 'checks_passed':
             raise ValueError('Calibration failed its checks; correct the landmarks before saving')
-        for panel in preview['panels'].values():
+        for name, panel in preview['panels'].items():
+            if panel.get('panel') != name:
+                raise ValueError(f'Calibration panel mismatch: expected {name}, got {panel.get("panel")}')
             verify_sealed_panel(panel)
             if not panel.get('camera_model'):
                 raise ValueError('Re-preview calibration to fit a consistent physical camera')
@@ -145,6 +153,7 @@ class CalibrationStore:
                   'confirmed_at': time.time(), 'reviewer': reviewer, 'operator_kind': kind,
                   'confirmation_scope': 'Operator reviewed the saved source calibration and overlay. Template placement is visual alignment only; point mode retains its separate marking checks. Neither is independent trajectory ground truth.',
                   'overlay_visible_during_confirmation': True}
+        record['record_sha256'] = record_digest(record)
         write(self.root/'confirmed'/(identifier+'.json'), record)
         return record
 
@@ -154,7 +163,11 @@ class CalibrationStore:
         rows = [r for r in rows if r['source_sha256'] == source]
         for row in rows:
             try:
-                for panel in row['panels'].values():verify_sealed_panel(panel)
+                verify_sealed_record(row)
+                for name, panel in row['panels'].items():
+                    if panel.get('panel') != name:
+                        raise ValueError('Calibration panel mismatch')
+                    verify_sealed_panel(panel)
                 row['evidence_integrity']='verified'
             except (ValueError, KeyError, TypeError):row['evidence_integrity']='needs_repreview'
         return sorted(rows, key=lambda r: r['confirmed_at'], reverse=True)
@@ -167,7 +180,10 @@ class CalibrationStore:
         assets = [json.loads((self.root/'confirmed'/(self.app.identifier(i)+'.json')).read_text()) for i in identifiers]
         validate_interval(assets, interval, source_sha256)
         for asset in assets:
-            for panel in asset['panels'].values():
+            verify_sealed_record(asset)
+            for name, panel in asset['panels'].items():
+                if panel.get('panel') != name:
+                    raise ValueError(f'Calibration panel mismatch: expected {name}, got {panel.get("panel")}')
                 verify_sealed_panel(panel)
                 if digest(panel['frame']['image_path']) != panel['frame']['image_sha256']:
                     raise ValueError('Saved calibration source frame has changed')

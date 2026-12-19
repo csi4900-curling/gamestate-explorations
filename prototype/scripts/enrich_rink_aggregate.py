@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import math
+import statistics
 from pathlib import Path
 
 from prototype.rink_coordinates import (
@@ -41,12 +42,24 @@ def panel_of(segment):
     raise ValueError(f"Unknown segment camera: {camera!r}")
 
 
+def _is_backfilled(sample):
+    return bool(
+        sample.get("geometry_backfilled")
+        or (sample.get("localization") or {}).get("geometry_backfilled")
+        or (sample.get("localization") or {}).get("backfilled_from_nearest_registered_frame_s") is not None
+        or (sample.get("calibration") or {}).get("geometry_backfilled")
+        or (sample.get("calibration") or {}).get("backfilled_from_time_s") is not None
+    )
+
+
 def map_sample(sample, *, panel, role, hog_y_m, lateral_sign, tee_distance):
     ice = sample.get("top_view_m")
     height = sample.get("conditional_height_adjusted_position_m")
     mapped = dict(sample)
     mapped["rink_panel"] = panel
     mapped["rink_role"] = role
+    if _is_backfilled(sample):
+        mapped["geometry_backfilled"] = True
     mapped["rink_ice_plane_m"] = (
         rink_position(ice, panel=panel, role=role, hog_y_m=hog_y_m,
                       lateral_sign=lateral_sign, tee_distance=tee_distance)
@@ -115,24 +128,31 @@ def enrich(aggregate, *, aggregate_path=None, lateral_sign=1.0,
             mapped_segment["rink_role"] = role
             if role not in ("departure", "receiving"):
                 mapped_segment["rink_coordinate_status"] = "unresolved_role"
-                samples = [dict(s, rink_position_m=None,
-                                rink_position_kind="unresolved_role",
-                                rink_panel=panel, rink_role=role)
-                           for s in segment.get("geometry_samples", [])]
+                samples = [
+                    {
+                        **s,
+                        "rink_position_m": None,
+                        "rink_position_kind": "unresolved_role",
+                        "rink_panel": panel,
+                        "rink_role": role,
+                        **({"geometry_backfilled": True} if _is_backfilled(s) else {}),
+                    }
+                    for s in segment.get("geometry_samples", [])
+                ]
             else:
                 samples = [map_sample(s, panel=panel, role=role, hog_y_m=hog_y_m,
                                       lateral_sign=lateral_sign,
                                       tee_distance=tee_distance)
                            for s in segment.get("geometry_samples", [])]
-                mapped_segment["rink_coordinate_status"] = (
-                    "mapped_height_adjusted" if any(
-                        s.get("rink_height_adjusted_m") is not None for s in samples)
-                    else "mapped_ice_plane" if any(
-                        s.get("rink_ice_plane_m") is not None for s in samples)
-                    else "no_local_position"
-                )
             mapped_segment["geometry_samples"] = samples
-            mapped_segment.update(rink_endpoints(samples))
+            endpoints = rink_endpoints(samples)
+            mapped_segment.update(endpoints)
+            if role in ("departure", "receiving"):
+                mapped_segment["rink_coordinate_status"] = (
+                    "mapped_height_adjusted"
+                    if endpoints["rink_sample_count"] > 0
+                    else "unavailable"
+                )
             mapped_segment["physical_identity_verified"] = False
             segment_count += 1
             sample_count += len(samples)
@@ -146,6 +166,7 @@ def enrich(aggregate, *, aggregate_path=None, lateral_sign=1.0,
             receiving = by_id.get(link["receiving_segment"])
             if not departure or not receiving:
                 links.append({**link, "spatial_consistency": "missing_segment"})
+                link_rows.append(links[-1])
                 continue
             da = [s for s in departure["geometry_samples"]
                   if s.get("rink_position_m") is not None]
@@ -153,6 +174,7 @@ def enrich(aggregate, *, aggregate_path=None, lateral_sign=1.0,
                   if s.get("rink_position_m") is not None]
             if not da or not rb:
                 links.append({**link, "spatial_consistency": "missing_rink_position"})
+                link_rows.append(links[-1])
                 continue
             # Both samples are already in the shared rink frame.
             diagnostic = handoff_from_rink(
@@ -161,6 +183,10 @@ def enrich(aggregate, *, aggregate_path=None, lateral_sign=1.0,
                 receiving_time_s=rb[0]["time_s"],
                 max_plausible_speed=max_plausible_speed,
             )
+            dt = diagnostic.get("gap_s")
+            if dt is not None and math.isfinite(dt) and dt <= 0:
+                diagnostic["spatial_consistency"] = "simultaneous_overlap"
+                diagnostic["speed_status"] = "simultaneous_overlap"
             links.append({**link, **diagnostic})
             link_rows.append(links[-1])
         mapped_event = {k: v for k, v in event.items() if k not in ("segments", "cross_view_links")}
@@ -172,7 +198,13 @@ def enrich(aggregate, *, aggregate_path=None, lateral_sign=1.0,
     for link in link_rows:
         status_counts[link["spatial_consistency"]] = status_counts.get(
             link["spatial_consistency"], 0) + 1
-    gaps = [l["gap_m"] for l in link_rows if l.get("gap_m") is not None]
+    gaps = [
+        l["gap_m"]
+        for l in link_rows
+        if l.get("gap_m") is not None
+        and l.get("spatial_consistency") != "simultaneous_overlap"
+        and (l.get("gap_s") is None or l["gap_s"] > 0)
+    ]
     speeds = [l["implied_speed_m_s"] for l in link_rows
               if l.get("implied_speed_m_s") is not None]
     result = {
@@ -217,15 +249,16 @@ def enrich(aggregate, *, aggregate_path=None, lateral_sign=1.0,
             "mapped_geometry_samples": mapped_count,
             "cross_view_links": len(link_rows),
             "link_status_counts": status_counts,
-            "gap_m_median": sorted(gaps)[len(gaps) // 2] if gaps else None,
+            "gap_m_median": statistics.median(gaps) if gaps else None,
             "gap_m_max": max(gaps) if gaps else None,
-            "implied_speed_m_s_median": sorted(speeds)[len(speeds) // 2] if speeds else None,
+            "implied_speed_m_s_median": statistics.median(speeds) if speeds else None,
             "implied_speed_m_s_max": max(speeds) if speeds else None,
         },
         "provenance": {
+            **provenance,
             "input_aggregate": str(Path(aggregate_path).resolve()) if aggregate_path else None,
             "input_aggregate_sha256": digest(aggregate_path) if aggregate_path else None,
-            "source_sha256": (aggregate.get("context") or {}).get("source_sha256"),
+            "source_sha256": (aggregate.get("context") or {}).get("source_sha256") or provenance.get("source_sha256"),
             "postprocessing": True,
             "inference_changed": False,
             "frozen_run_modified": False,

@@ -23,6 +23,9 @@ DEFAULTS = {'samples_per_track': 5, 'minimum_track_observations': 20,
 
 def candidates(path, settings):
     """Evenly spaced full-body observations for each sufficiently long track."""
+    samples_per_track = settings['samples_per_track']
+    if isinstance(samples_per_track, bool) or not isinstance(samples_per_track, int) or samples_per_track <= 0:
+        raise ValueError('samples_per_track must be a positive integer')
     tracks = {}
     with Path(path).open() as stream:
         for line in stream:
@@ -37,7 +40,7 @@ def candidates(path, settings):
     for key, rows in tracks.items():
         if len(rows) < settings['minimum_track_observations']:
             continue
-        count = min(settings['samples_per_track'], len(rows))
+        count = min(samples_per_track, len(rows))
         if count <= 1:
             chosen[key] = [rows[0]]
         else:
@@ -54,6 +57,12 @@ def read_sample(cap, frame_index):
             if ok and round(cap.get(cv2.CAP_PROP_POS_FRAMES)) == frame_index + 1:
                 return image
     cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
+    landed = round(cap.get(cv2.CAP_PROP_POS_FRAMES))
+    if 0 <= landed < frame_index:
+        if not all(cap.grab() for _ in range(frame_index - landed)):
+            return None
+    elif landed != frame_index:
+        return None
     ok, image = cap.read()
     if ok and round(cap.get(cv2.CAP_PROP_POS_FRAMES)) == frame_index + 1:
         return image
@@ -111,11 +120,12 @@ def run(*, public_run, video, config_path, output, settings=None):
             if use_batched:
                 h, w = image.shape[:2]
                 for key, time_s, box in wanted[frame]:
-                    x0, y0, x1, y1 = box
-                    if len(box) == 4 and all(math.isfinite(v) for v in box) and 0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h:
-                        crop = image[math.floor(y0):math.ceil(y1), math.floor(x0):math.ceil(x1)].copy()
-                    else:
-                        crop = None
+                    crop = None
+                    if (isinstance(box, (list, tuple)) and len(box) == 4
+                            and all(not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) for v in box)):
+                        x0, y0, x1, y1 = box
+                        if 0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h:
+                            crop = image[math.floor(y0):math.ceil(y1), math.floor(x0):math.ceil(x1)].copy()
                     pending_meta.append((key, time_s, frame, box))
                     pending_crops.append(crop)
                     if len(pending_crops) >= batch_size:

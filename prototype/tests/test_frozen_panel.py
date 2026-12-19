@@ -61,3 +61,39 @@ def test_a_still_picture_with_moving_overlay_is_still_frozen(tmp_path):
     report = scan(tmp_path / 'overlay.mp4')
     for panel in ('left', 'right'):
         assert report['panels'][panel]['frozen_intervals'], panel
+
+
+def test_ffmpeg_failure_raises_runtime_error_with_stderr(tmp_path):
+    import pytest
+    missing = tmp_path / 'does_not_exist.mp4'
+    with pytest.raises(RuntimeError, match='ffmpeg failed'):
+        scan(missing)
+
+
+def test_non_unit_fps_scales_timestamps_and_accounts_for_baseline_onset(tmp_path):
+    video = tmp_path / 'frozen_fps2.mp4'
+    write_video(video, right_frozen_from=20, right_frozen_to=60)
+    report = scan(video, fps=2, baseline_seconds=10, min_seconds=30)
+    assert report['fps'] == 2
+    assert report['panels']['left']['frozen_intervals'] == []
+    intervals = report['panels']['right']['frozen_intervals']
+    assert len(intervals) == 1
+    assert 19.0 <= intervals[0]['start_s'] <= 21.0
+    assert 59.0 <= intervals[0]['end_s'] <= 61.0
+    assert 38.0 <= intervals[0]['seconds'] <= 42.0
+
+
+def test_freeze_slightly_longer_than_min_seconds_is_not_dropped_by_baseline_lag(tmp_path):
+    video = tmp_path / 'frozen_34s.mp4'
+    write_video(video, right_frozen_from=15, right_frozen_to=49)
+    report = scan(video, fps=1, baseline_seconds=10, min_seconds=30)
+    intervals = report['panels']['right']['frozen_intervals']
+    assert len(intervals) == 1
+    assert 14.0 <= intervals[0]['start_s'] <= 16.0
+    assert 48.0 <= intervals[0]['end_s'] <= 50.0
+    assert intervals[0]['seconds'] >= 30.0
+
+    short_video = tmp_path / 'frozen_20s.mp4'
+    write_video(short_video, right_frozen_from=15, right_frozen_to=35)
+    short_report = scan(short_video, fps=1, baseline_seconds=10, min_seconds=30)
+    assert short_report['panels']['right']['frozen_intervals'] == []

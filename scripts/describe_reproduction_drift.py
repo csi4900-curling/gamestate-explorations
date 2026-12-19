@@ -8,6 +8,7 @@ from pathlib import Path
 import argparse
 import json
 import math
+import sys
 
 from reproduce import ROOT, OUTPUTS, METADATA_KEYS, load
 
@@ -87,6 +88,17 @@ def main():
     parser.add_argument("workspace", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    missing_baselines = [relative for relative in OUTPUTS if not (ROOT / relative).is_file()]
+    if len(missing_baselines) == len(OUTPUTS) or not (ROOT / "prototype/stone-accuracy/results.json").is_file():
+        sys.stderr.write(
+            "scripts/describe_reproduction_drift.py requires archived pre-consolidation "
+            "baseline experiment outputs (git history through commit 1e6c5e8). Missing "
+            f"{len(missing_baselines)} of {len(OUTPUTS)} baseline files.\n"
+        )
+        raise SystemExit(2)
+    if not args.workspace.is_dir():
+        sys.stderr.write(f"Workspace directory does not exist: {args.workspace}\n")
+        raise SystemExit(2)
     rows = []
     for relative in OUTPUTS:
         a, b = ROOT / relative, args.workspace / relative

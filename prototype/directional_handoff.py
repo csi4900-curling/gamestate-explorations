@@ -4,12 +4,23 @@ Uses the existing finite-line crossing implementation. Signed hog coordinates
 are part of the calibrated coordinate convention, not inferred end parity.
 Temporal uniqueness is not physical identity; all competing crossings survive.
 """
+import math
 from prototype.line_crossing_events import LineCrossings
+
+SAME_CROSSING_TOLERANCE_S = 15.0
 
 
 def metric_crossings(rows, *, hog_y_by_panel, sheet_half_width_m=2.375, max_geometry_gap_s=4.5):
-    if set(hog_y_by_panel)!={'left','right'} or any(not y for y in hog_y_by_panel.values()):
+    if (
+        set(hog_y_by_panel) != {'left', 'right'}
+        or any(
+            isinstance(y, bool) or not isinstance(y, (int, float)) or not math.isfinite(y) or y == 0
+            for y in hog_y_by_panel.values()
+        )
+    ):
         raise ValueError('Explicit signed hog coordinates are required for both panels')
+    if hog_y_by_panel['left'] * hog_y_by_panel['right'] >= 0:
+        raise ValueError('Calibrated hog_y_by_panel must have opposite signs for left and right panels')
     engines={}
     last_mapped={panel:{} for panel in hog_y_by_panel}
     for panel in hog_y_by_panel:
@@ -61,6 +72,27 @@ def metric_crossings(rows, *, hog_y_by_panel, sheet_half_width_m=2.375, max_geom
     return sorted(result,key=lambda e:e['crossing_time_s'])
 
 
+def _collect_used_tracks(events, handoffs):
+    used_tracks = set()
+    for e in events:
+        h_e = handoffs[e['id']]
+        e_panel = h_e['role_evidence'].get('panel')
+        if e_panel and e.get('track_id') is not None:
+            used_tracks.add((e_panel, e['track_id']))
+        if h_e['status'] != 'unresolved':
+            sel_id = h_e.get('selected_counterpart_id')
+            cands = h_e.get('candidates') or []
+            chosen = (
+                [c for c in cands if c.get('id') == sel_id]
+                if sel_id is not None
+                else (cands if len(cands) == 1 else [])
+            )
+            for c in chosen:
+                if c.get('panel') and c.get('track_id') is not None:
+                    used_tracks.add((c['panel'], c['track_id']))
+    return used_tracks
+
+
 def resolve_short_receiving_approaches(events, handoffs, rows, *, hog_y_by_panel, sheet_half_width_m=2.375):
     """Link unresolved departures to a unique receiving track stopping short of the far hog line."""
     unresolved = [e for e in events if handoffs[e['id']]['status'] == 'unresolved'
@@ -68,6 +100,7 @@ def resolve_short_receiving_approaches(events, handoffs, rows, *, hog_y_by_panel
                   and handoffs[e['id']].get('interval_s')]
     if not unresolved:
         return []
+    used_tracks = _collect_used_tracks(events, handoffs)
     tracks = {}
     for row in rows:
         t = row['time_s']
@@ -78,36 +111,40 @@ def resolve_short_receiving_approaches(events, handoffs, rows, *, hog_y_by_panel
                 if tid is None or xy is None:
                     continue
                 tracks.setdefault((panel, tid), []).append((t, xy, s['pixel'], s['confidence']))
-    added = []
+    event_matches = {}
     for event in unresolved:
         h = handoffs[event['id']]
         dep_panel = h['role_evidence']['panel']
         rec_panel = 'right' if dep_panel == 'left' else 'left'
         hog_y = hog_y_by_panel[rec_panel]
         hog_abs = abs(hog_y)
+        sign = 1.0 if hog_y > 0 else -1.0
         start, end = h['interval_s']
         # A real curling delivery reaches the opposite hog line within ~35 s;
         # never link a stale/false departure to an unrelated stone minutes later.
         end = min(end, start + 35.0)
         matches = []
         for (panel, tid), pts in tracks.items():
-            if panel != rec_panel:
+            if panel != rec_panel or (panel, tid) in used_tracks:
                 continue
             in_win = [p for p in pts if start <= p[0] < end]
             if len(in_win) < 5:
                 continue
-            # Must arrive from far ice beyond the hog line and travel steadily toward the house,
-            # coming close to (or stopping just short of) the hog line inside sheet width.
-            y_abs = [abs(p[1][1]) for p in in_win]
+            # Must arrive from far ice beyond the hog line (signed along-ice coordinate)
+            # and travel steadily toward the house, stopping short of the hog line inside sheet width.
+            y_signed = [sign * p[1][1] for p in in_win]
             x_in = [abs(p[1][0]) for p in in_win]
-            if y_abs[0] < hog_abs + 2.0 or min(y_abs) > hog_abs + 1.5:
+            if y_signed[0] < hog_abs + 2.0:
                 continue
-            if y_abs[0] - min(y_abs) < 4.0:
+            min_y = min(y_signed)
+            if min_y < hog_abs or min_y > hog_abs + 1.5:
+                continue
+            if y_signed[0] - min_y < 4.0:
                 continue
             if min(x_in) > sheet_half_width_m:
                 continue
-            # Ensure stone was not already sitting near the house before departure.
-            earlier = [abs(p[1][1]) for p in pts if p[0] < start]
+            # Ensure stone was not already sitting near/behind the house before departure.
+            earlier = [sign * p[1][1] for p in pts if p[0] < start]
             if earlier and min(earlier) < hog_abs + 2.0:
                 continue
             first_obs, second_obs = in_win[0], in_win[1]
@@ -133,18 +170,48 @@ def resolve_short_receiving_approaches(events, handoffs, rows, *, hog_y_by_panel
                 'panel': rec_panel,
                 'role': 'receiving',
                 'hog_y_m': hog_y,
-                'min_abs_y_m': min(y_abs),
-                'approach_travel_m': y_abs[0] - min(y_abs),
+                'min_abs_y_m': min_y,
+                'min_signed_y_m': min_y,
+                'approach_travel_m': y_signed[0] - min_y,
             }
             matches.append(cand)
-        if len(matches) == 1:
+        event_matches[event['id']] = matches
+    users = {}
+    for eid, matches in event_matches.items():
+        for m in matches:
+            users.setdefault((m['panel'], m['track_id']), []).append(eid)
+    added = []
+    added_ids = set()
+    for event in unresolved:
+        eid = event['id']
+        h = handoffs[eid]
+        matches = event_matches[eid]
+        conflicts = {
+            m['id']: users[(m['panel'], m['track_id'])]
+            for m in matches
+            if len(users[(m['panel'], m['track_id'])]) > 1
+        }
+        if conflicts:
+            h.update(
+                status='ambiguous',
+                candidates=matches,
+                shared_counterpart_candidates=conflicts,
+                basis='Shared short-of-hog receiving approach candidate across multiple unresolved departure events.',
+            )
+            for m in matches:
+                if m['id'] not in added_ids:
+                    added.append(m)
+                    added_ids.add(m['id'])
+        elif len(matches) == 1:
             cand = matches[0]
             h.update(
                 status='provisional_unique_receiving_approach_short_of_hog',
                 candidates=[cand],
                 basis='Unique opposite-panel receiving track approaching from far ice and stopping short of the hog line.',
             )
-            added.append(cand)
+            if cand['id'] not in added_ids:
+                added.append(cand)
+                added_ids.add(cand['id'])
     return added
 
 
@@ -158,23 +225,7 @@ def resolve_post_hog_departures(events, handoffs, rows, *, hog_y_by_panel, sheet
     ]
     if not unresolved:
         return []
-    used_tracks = set()
-    for e in events:
-        h_e = handoffs[e['id']]
-        e_panel = h_e['role_evidence'].get('panel')
-        if e_panel and e.get('track_id') is not None:
-            used_tracks.add((e_panel, e['track_id']))
-        if h_e['status'] != 'unresolved':
-            sel_id = h_e.get('selected_counterpart_id')
-            cands = h_e.get('candidates') or []
-            chosen = (
-                [c for c in cands if c.get('id') == sel_id]
-                if sel_id is not None
-                else (cands if len(cands) == 1 else [])
-            )
-            for c in chosen:
-                if c.get('panel') and c.get('track_id') is not None:
-                    used_tracks.add((c['panel'], c['track_id']))
+    used_tracks = _collect_used_tracks(events, handoffs)
     tracks = {}
     for row in rows:
         t = row['time_s']
@@ -185,7 +236,7 @@ def resolve_post_hog_departures(events, handoffs, rows, *, hog_y_by_panel, sheet
                 if tid is None or xy is None:
                     continue
                 tracks.setdefault((panel, tid), []).append((t, xy, s['pixel'], s['confidence']))
-    added = []
+    event_matches = {}
     for event in unresolved:
         h = handoffs[event['id']]
         rec_panel = h['role_evidence']['panel']
@@ -248,29 +299,66 @@ def resolve_post_hog_departures(events, handoffs, rows, *, hog_y_by_panel, sheet
             matches.append(cand)
         if len(matches) > 1 and track_colours:
             primary_col = track_colours.get(rec_panel, {}).get(str(event.get('track_id')))
-            if primary_col in ('red', 'yellow'):
-                col_matches = [
-                    m for m in matches
-                    if track_colours.get(dep_panel, {}).get(str(m['track_id'])) == primary_col
-                ]
+            cand_colours = {
+                m['id']: track_colours.get(dep_panel, {}).get(str(m['track_id']))
+                for m in matches
+            }
+            # Match resolve_colour_ties(): require every rival to have a known colour;
+            # never silently discard an unknown-colour (None) rival.
+            if primary_col in ('red', 'yellow') and all(
+                col in ('red', 'yellow') for col in cand_colours.values()
+            ):
+                col_matches = [m for m in matches if cand_colours[m['id']] == primary_col]
                 if len(col_matches) == 1:
                     matches = col_matches
-        if len(matches) == 1:
+        event_matches[event['id']] = matches
+    users = {}
+    for eid, matches in event_matches.items():
+        for m in matches:
+            users.setdefault((m['panel'], m['track_id']), []).append(eid)
+    added = []
+    added_ids = set()
+    for event in unresolved:
+        eid = event['id']
+        h = handoffs[eid]
+        matches = event_matches[eid]
+        conflicts = {
+            m['id']: users[(m['panel'], m['track_id'])]
+            for m in matches
+            if len(users[(m['panel'], m['track_id'])]) > 1
+        }
+        if conflicts:
+            h.update(
+                status='ambiguous',
+                candidates=matches,
+                shared_counterpart_candidates=conflicts,
+                basis='Shared post-hog departure candidate across multiple unresolved receiving events.',
+            )
+            for m in matches:
+                if m['id'] not in added_ids:
+                    added.append(m)
+                    added_ids.add(m['id'])
+        elif len(matches) == 1:
             cand = matches[0]
-            used_tracks.add((dep_panel, cand['track_id']))
             h.update(
                 status='provisional_unique_post_hog_departure',
                 candidates=[cand],
                 basis='Unique opposite-panel departure track emerging past the hog line and travelling toward far ice.',
             )
-            added.append(cand)
+            if cand['id'] not in added_ids:
+                added.append(cand)
+                added_ids.add(cand['id'])
     return added
 
 
 def hypotheses(events, roles, crossings, source_interval, *, max_flight_s=35.0):
     ordered=sorted(events,key=lambda e:e['crossing_time_s']);result={}
-    primary_by_track={(roles[e['id']].get('panel'),e.get('track_id')):e['crossing_time_s']
-                      for e in ordered if e.get('track_id') is not None}
+    primary_by_track={}
+    for e in ordered:
+        if e.get('track_id') is not None:
+            primary_by_track.setdefault(
+                (roles[e['id']].get('panel'), e['track_id']), []
+            ).append(e['crossing_time_s'])
     for i,event in enumerate(ordered):
         evidence=roles[event['id']];role=evidence['role'];panel=evidence.get('panel')
         common={'role_evidence':evidence,'physical_identity_verified':False,
@@ -291,8 +379,10 @@ def hypotheses(events, roles, crossings, source_interval, *, max_flight_s=35.0):
         candidates=[
             c for c in candidates
             if c['panel']!=panel and c['role']==target
-            and not ((c['panel'],c.get('track_id')) in primary_by_track
-                     and abs(primary_by_track[(c['panel'],c.get('track_id'))]-t)>2.0)
+            and not any(
+                abs(tp - c['crossing_time_s']) <= SAME_CROSSING_TOLERANCE_S
+                for tp in primary_by_track.get((c['panel'], c.get('track_id')), ())
+            )
         ]
         result[event['id']]={**common,'interval_s':[start,end],'candidate_role':target,
             'candidates':candidates,'status':'provisional_unique_temporal_hog_crossing' if len(candidates)==1

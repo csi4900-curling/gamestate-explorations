@@ -7,8 +7,16 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "prototype"))
-from cache_contract import file_sha256
-from end_evaluation import evaluate_end, validate_reference
+try:
+    from cache_contract import file_sha256
+    from end_evaluation import evaluate_end, validate_reference
+except ModuleNotFoundError as exc:
+    sys.stderr.write(
+        "scripts/evaluate_unseen_end.py requires archived pre-consolidation module "
+        f"{exc.name!r} (prototype/cache_contract.py, prototype/end_evaluation.py; "
+        "git history through commit 1e6c5e8).\n"
+    )
+    raise SystemExit(2) from None
 
 
 def write_new(path, value):

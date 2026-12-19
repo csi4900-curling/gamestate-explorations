@@ -1,10 +1,10 @@
-# Current Pipeline Architecture & 39-Module Code Map
+# Current Pipeline Architecture & 40-Module Code Map
 
 This document is the complete inventory and reading guide for the active
 left/right split-screen curling pipeline under `prototype/`. Historical research
 scripts were archived in git history (through commit `1e6c5e8`); `prototype/`
-now contains only the **39 active Python modules**, **5 configuration files**,
-**4 web UI / labelling files**, and **35 test files**.
+now contains only the **40 active Python modules**, **5 configuration files**,
+**4 web UI / labelling files**, and **37 test files**.
 
 ## End-to-End Data Flow
 
@@ -45,16 +45,16 @@ Source 1080p MP4 + Explicit Dual-Panel Camera Calibration
 
 ---
 
-## Guided Reading Order (All 39 Active Modules)
+## Guided Reading Order (All 40 Active Modules)
 
 ### 1. Workbench Server, UI & Orchestration (`4` modules + `4` UI files)
-- [`prototype/workbench.py`](../prototype/workbench.py): HTTP API server (with byte-range video streaming), job lifecycle (`prepare`, `execute`, `retry`, `rebuild_outputs`), code snapshotting (`44` files), reviews, and `/events` / `/score-and-rocks` / `/stone-histories` endpoints.
+- [`prototype/workbench.py`](../prototype/workbench.py): HTTP API server (with byte-range video streaming, `/files/` and `/data-files/` serving, and localhost CSRF protection), job lifecycle (`prepare`, `execute`, `retry`, `rebuild_outputs`), code snapshotting (`45` files), reviews, and `/events` / `/score-and-rocks` / `/stone-histories` endpoints.
 - [`prototype/product_pipeline.py`](../prototype/product_pipeline.py): Stage runner (`assemble`, `boards`, `finish`) and unified `attach_event_colours()`.
-- [`prototype/review_presentation.py`](../prototype/review_presentation.py): Read-only view preparation for imported runs.
+- [`prototype/review_presentation.py`](../prototype/review_presentation.py): Builds read-only, observation-only presentation views (boards, trajectories, camera-fragments) over completed non-imported runs without mutating frozen results.
 - [`prototype/public_event_audit.py`](../prototype/public_event_audit.py): Strict frame-grid integrity verifier (`verify_scan`) for observation/detection reuse.
 - UI & utility files: [`workbench.html`](../prototype/workbench.html), [`calibration_ui.js`](../prototype/calibration_ui.js), [`calibration_template.js`](../prototype/calibration_template.js), [`source_label_tool.html`](../prototype/source_label_tool.html).
 
-### 2. Explicit Camera Calibration & Geometry (`9` modules)
+### 2. Explicit Camera Calibration & Geometry (`10` modules)
 - [`prototype/calibration_store.py`](../prototype/calibration_store.py): Immutable source-hash-bound calibration frames, previews, confirmations, and per-job bundle snapshotting.
 - [`prototype/rink_template.py`](../prototype/rink_template.py): Interactive connected rink-template homography fitter (`operator_template_alignment_v1`).
 - [`prototype/rink_calibration.py`](../prototype/rink_calibration.py): Landmark geometry, panel homography checks, validity intervals, and bundle loader.
@@ -66,7 +66,7 @@ Source 1080p MP4 + Explicit Dual-Panel Camera Calibration
 - [`prototype/stone_measurement.py`](../prototype/stone_measurement.py): Clipped-box support check (`body_point_support`) preventing cropped border boxes from corrupting geometry.
 - [`prototype/calibration_review.py`](../prototype/calibration_review.py): Read-only HTML calibration evidence viewer (`result/calibration/index.html`).
 
-### 3. Pass 1 & Pass 2 — Detection, Tracking, Observations & OCR (`7` modules)
+### 3. Pass 1 & Pass 2: Detection, Tracking, Observations & OCR (`8` modules)
 - [`prototype/learned_event_pipeline.py`](../prototype/learned_event_pipeline.py): Two-pass observation runner (`Pass 1` iGPU detection/tracking + dual-hog scheduling; `Pass 2` 1 Hz probe + scheduled SIFT geometry + OCR).
 - [`prototype/stone_detector.py`](../prototype/stone_detector.py): YOLOv8 stone detector adapter with explicit `openvino_gpu` or `pytorch` backends (no silent fallback).
 - [`prototype/detection_cache.py`](../prototype/detection_cache.py): Verified SHA-256-bound detector replay / interrupted-prefix resumption.
@@ -74,12 +74,13 @@ Source 1080p MP4 + Explicit Dual-Panel Camera Calibration
 - [`prototype/match_observation.py`](../prototype/match_observation.py): Explicit-calibration per-frame board observer (`MatchObserver`), coverage/gap tracker, and scheduled inactive-interval skipper.
 - [`prototype/scoreboard_observation.py`](../prototype/scoreboard_observation.py): RapidOCR scoreboard polling retaining raw tokens and abstaining when unreadable.
 - [`prototype/score_grid.py`](../prototype/score_grid.py): Parses team score rows and per-end grid cells from OCR tokens.
+- [`prototype/frozen_panel.py`](../prototype/frozen_panel.py): Diagnostic source-video check detecting static/frozen left or right camera-panel intervals (`>= 30 s`) independently of detection or geometry.
 
 ### 4. Unified Stone Colour Classification (`2` modules)
 - [`prototype/track_colours.py`](../prototype/track_colours.py): Samples crops across every tracked stone using sequential 180-frame GOP-aware decoding and classifies red vs. yellow via OpenCLIP.
 - [`prototype/stone_colour_model.py`](../prototype/stone_colour_model.py): Local-cached OpenCLIP ViT-B-32 zero-shot stone colour model wrapper.
 
-### 5. Event Aggregation, Cross-View Handoff & Shared-Rink Trajectories (`8` modules)
+### 5. Event Aggregation, Cross-View Handoff & Shared-Rink Trajectories (`9` modules)
 - [`prototype/directional_event_aggregate.py`](../prototype/directional_event_aggregate.py): Builds unified throws by promoting unclaimed calibrated receiving hog crossings (`M000xx`), pairing opposite-panel departures, filtering `<= 2`-frame unconfirmed pixel-line flickers, and retaining unmatched camera fragments.
 - [`prototype/directional_handoff.py`](../prototype/directional_handoff.py): Metric hog-crossing detector (`metric_crossings`), bidirectional temporal/colour handoff hypotheses, and bounded (`<= 35 s`) short-of-hog approach recovery for hogged stones.
 - [`prototype/camera_motion_role.py`](../prototype/camera_motion_role.py): Determines whether a crossing is `departure` or `receiving` from calibrated motion direction relative to the house.
@@ -106,7 +107,7 @@ Source 1080p MP4 + Explicit Dual-Panel Camera Calibration
 1. [`workbench.json`](../prototype/config/workbench.json) — active workbench profile (`.venv-detector`, OpenVINO GPU, explicit calibration required).
 2. [`line-events-5hz.json`](../prototype/config/line-events-5hz.json) — 5 Hz detector/tracker configuration (`confidence=0.1`, ByteTrack).
 3. [`bytetrack-5hz.yaml`](../prototype/config/bytetrack-5hz.yaml) — ByteTrack tracker thresholds tuned for 5 Hz (`track_low_thresh=0.1`).
-4. [`learned-directional-two-view-explicit-calibration.json`](../prototype/config/learned-directional-two-view-explicit-calibration.json) — explicit-calibration geometry, two-pass scheduling (`probe_hz=1.0`, `before_s=12.0`, `primary_before_s=16.0`, `after_s=35.0`), SIFT registration, YOLOv8-seg foreground mask, and RapidOCR config.
+4. [`learned-directional-two-view-explicit-calibration.json`](../prototype/config/learned-directional-two-view-explicit-calibration.json): explicit-calibration geometry, two-pass scheduling (`probe_hz=1.0`, `before_s=18.0`, `primary_before_s=18.0`, `after_s=35.0`), SIFT registration, YOLOv8-seg foreground mask, and RapidOCR config.
 5. [`stone-colour.example.json`](../prototype/config/stone-colour.example.json) — OpenCLIP ViT-B-32 colour classifier configuration.
 
 ## Scientific Boundaries

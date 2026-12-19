@@ -30,3 +30,21 @@ def test_final_status_and_timestamps_are_not_blindly_trusted():
     data[-1]['time_s'] = 0
     with pytest.raises(ValueError):
         verify_scan(events(), data)
+
+
+@pytest.mark.parametrize('updates', [
+    {'source_fps': 0},
+    {'source_fps': -30},
+    {'source_fps': float('nan')},
+    {'source_fps': True},
+    {'sample_step_frames': 0},
+    {'sample_step_frames': -3},
+    {'sample_step_frames': 1.5},
+    {'sample_step_frames': True},
+    {'source_interval_s': [10, 10], 'sampled_frames': 0},
+    {'source_interval_s': [11, 10], 'sampled_frames': 0},
+])
+def test_rejects_invalid_fps_step_or_empty_expected_grid(updates):
+    bad = {**events(), **updates}
+    with pytest.raises(ValueError):
+        verify_scan(bad, [])

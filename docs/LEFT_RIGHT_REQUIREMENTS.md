@@ -143,8 +143,9 @@ missing geometry requiring review or another explicit pose calibration.
 Calibration without longitudinal perspective
 support is limited to the bounded marked image region.
 
-The previous automatic baseline remains selectable with
-`--profile prototype/config/workbench-legacy-baseline.json` for reproducibility.
-It is experimental and its availability does not certify accuracy. Explicit
+The previous automatic baseline (`prototype/config/workbench-legacy-baseline.json`)
+was archived in git history (through commit `1e6c5e8`) during pipeline consolidation
+and is no longer shipped in the active `prototype/config/` directory.
+It was experimental and its availability did not certify accuracy. Explicit
 calibration does not solve physical identity, feed synchronization, absolute
 stone-position accuracy, or the remaining full-match acceptance requirements.

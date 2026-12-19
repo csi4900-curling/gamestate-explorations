@@ -4,6 +4,7 @@ Description=Curling match workbench (development pipeline)
 [Service]
 Type=exec
 WorkingDirectory=%h/curling-project
+Environment=PATH=%h/.local/bin:%h/.nix-profile/bin:/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/curling-project/curling-workbench
 Restart=on-failure
 RestartSec=3

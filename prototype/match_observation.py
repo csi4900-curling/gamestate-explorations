@@ -14,7 +14,7 @@ import cv2
 import numpy as np
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-from body_localization import feature_heights, transported_reference_camera, localize, project
+from body_localization import feature_heights, localize, project
 from prototype.scoreboard_observation import ScoreboardObserver
 
 
@@ -96,17 +96,20 @@ class MatchObserver:
         code_names=('match_observation.py','scoreboard_observation.py','score_grid.py',
                     'body_localization.py','stone_measurement.py','rink_calibration.py',
                     'pinhole_calibration.py','rink_template.py','calibrated_camera_geometry.py',
-                    'calibration_pose.py','camera_foreground.py')
+                    'calibration_pose.py','camera_foreground.py',
+                    'frozen_panel.py','directional_handoff.py')
         code_names=tuple(name for name in code_names if Path(__file__).with_name(name).exists())
         self.provenance['code_sha256']={name:sha(Path(__file__).with_name(name)) for name in code_names}
         snapshot=self.output/'code-snapshot';snapshot.mkdir(exist_ok=True)
         for name in code_names:(snapshot/name).write_bytes(Path(__file__).with_name(name).read_bytes())
         (self.output/'match-observation-protocol.json').write_text(json.dumps(self.provenance,indent=2))
 
-    def _record_ocr(self, frame, now):
+    def _record_ocr(self, frame, now, frame_index=None):
         score = None
         if self.next_score is None or now + 1e-8 >= self.next_score:
             score = self.ocr.observe(frame, now)
+            if frame_index is not None:
+                score['frame_index'] = frame_index
             self.ocr_s += score['wall_seconds']
             self.next_score = now + self.interval
             self.score_stream.write(json.dumps(score) + '\n')
@@ -122,7 +125,6 @@ class MatchObserver:
         for panel, board in state['boards'].items():
             diag = board['registration']
             if diag.get('status') == 'geometry_skipped_inactive_interval':
-                self.open_calibration_gaps[panel] = None
                 continue
             coverage = self.calibration_coverage[panel]
             coverage['frames'] += 1
@@ -151,7 +153,7 @@ class MatchObserver:
     def write_state(self, state, frame=None):
         now = state['time_s']
         if frame is not None and state.get('score_observation') is None and (self.next_score is None or now + 1e-8 >= self.next_score):
-            state['score_observation'] = self._record_ocr(frame, now)
+            state['score_observation'] = self._record_ocr(frame, now, state.get('frame_index'))
         self._record_coverage(state)
         state['last_observed_totals'] = {k: {**v, 'age_s': now - v['observed_at_s']} for k, v in self.last_score.items()}
         self.stream.write(json.dumps(state) + '\n')
@@ -188,7 +190,7 @@ class MatchObserver:
                 'complete_board_verified': False, 'end_identity': None,
             }
         self.geometry_skipped_frames += 1
-        score = self._record_ocr(frame, now) if frame is not None else None
+        score = self._record_ocr(frame, now, row.get('frame_index')) if frame is not None else None
         state = {'time_s': now, 'frame_index': row['frame_index'], 'boards': boards,
                  'score_observation': score,
                  'last_observed_totals': {k: {**v, 'age_s': now - v['observed_at_s']} for k, v in self.last_score.items()},
@@ -245,7 +247,7 @@ class MatchObserver:
                            'homography_normalized_pixels_to_local_metres':target.tolist() if target is not None else None,
                            'complete_board_verified':False,'end_identity':None}
         self.geometry_s+=time.perf_counter()-started
-        score=self._record_ocr(frame,now) if run_ocr else None
+        score=self._record_ocr(frame,now,row.get('frame_index')) if run_ocr else None
         state={'time_s':now,'frame_index':row['frame_index'],'boards':boards,
                'score_observation':score,'last_observed_totals':{k:{**v,'age_s':now-v['observed_at_s']} for k,v in self.last_score.items()},
                'current_end':None,'current_points_from_stones':None,

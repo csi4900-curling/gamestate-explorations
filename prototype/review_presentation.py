@@ -35,14 +35,34 @@ def focused_views(app,job):
     from prototype.scripts import render_rink_viewer
     native_pages=[source/name/'index.html' for name in ('trajectories','camera-fragments')]
     extent_aggregate=source/'aggregate-rink-throw-extent.json'
-    version=hashlib.sha256(Path(__file__).read_bytes()+Path(post_throw_state.__file__).read_bytes()+Path(render_rink_viewer.__file__).read_bytes()+payload_bytes+
-        b''.join(p.read_bytes() for p in [*native_pages, extent_aggregate] if p.exists())).hexdigest()[:20]
+    hash_inputs=[
+        *native_pages,
+        extent_aggregate,
+        source/'aggregate-rink.json',
+        source/'camera-fragments.json',
+        *(page.parent/'rink-data.js' for page in native_pages),
+    ]
+    version=hashlib.sha256(
+        Path(__file__).read_bytes()
+        +Path(post_throw_state.__file__).read_bytes()
+        +Path(render_rink_viewer.__file__).read_bytes()
+        +payload_bytes
+        +b''.join(p.name.encode()+b'\0'+p.read_bytes() for p in hash_inputs if p.exists())
+    ).hexdigest()[:20]
     destination=app.data/'presentations'/job['id']/version
     with app.lock:
         if not (destination/'index.html').exists():
             board=destination/'boards';board.mkdir(parents=True,exist_ok=True)
-            post_throw_state.render(board,Path(app.video(job['video_id'])['path']),payload,{},
+            try:
+                video_path=Path(app.video(job['video_id'])['path'])
+            except (FileNotFoundError,KeyError,ValueError):
+                video_path=Path(str(job.get('video_id') or 'video'))
+            post_throw_state.render(board,video_path,payload,{},
                 video_src='/media/'+job['video_id'],base_href=app.file_url(source/'boards')+'/',write_payload=False)
+            page_titles={
+                'trajectories':'Trajectories — corrected development presentation',
+                'camera-fragments':'Unresolved camera tracks (development presentation)',
+            }
             for name,page in zip(('trajectories','camera-fragments'),native_pages):
                 if page.exists():
                     target=destination/name;target.mkdir(exist_ok=True)
@@ -57,7 +77,7 @@ def focused_views(app,job):
                         if 'throw_extent_display' in agg_data:
                             current['throw_extent_display']=agg_data['throw_extent_display']
                         (target/'rink-data.js').write_text('window.RINK_DATA='+json.dumps(current,separators=(',',':')).replace('<','\\u003c')+';\n')
-                        text=render_rink_viewer.TEMPLATE.replace('__DATA__',app.file_url(target/'rink-data.js')).replace('__VIDEO__','/media/'+job['video_id']).replace('__TITLE__','Trajectories — corrected development presentation')
+                        text=render_rink_viewer.TEMPLATE.replace('__DATA__',app.file_url(target/'rink-data.js')).replace('__VIDEO__','/media/'+job['video_id']).replace('__TITLE__',page_titles[name])
                         text=text.replace('<meta charset="utf-8">','<meta charset="utf-8"><base href="'+html.escape(app.file_url(page.parent)+'/',quote=True)+'">',1)
                         (target/'index.html').write_text(text)
                     else:

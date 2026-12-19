@@ -11,6 +11,10 @@ import re
 from pathlib import Path
 
 
+def _normalize_label(text):
+    return re.sub('[^A-Z0-9]', '', str(text).upper())
+
+
 def parse_end_cells(tokens, team_labels):
     anchors=[t for t in tokens if t['normalized']=='END']
     columns={}
@@ -33,10 +37,11 @@ def parse_end_cells(tokens, team_labels):
     for end,headers in sorted(columns.items()):
         result[str(end)]={}
         for team in team_labels:
+            team_norm=_normalize_label(team)
             candidates=[]
             if len(headers)==1:
                 header=headers[0];hx0,hy0,hx1,hy1=header['bounds']
-                labels=[t for t in tokens if t['normalized']==team.upper() and t['bounds'][2]<hx0 and t['bounds'][1]>hy1]
+                labels=[t for t in tokens if t['normalized']==team_norm and t['bounds'][2]<hx0 and t['bounds'][1]>hy1]
                 for label in labels:
                     _,ly0,_,ly1=label['bounds']
                     for token in tokens:
@@ -51,7 +56,8 @@ def parse_end_cells(tokens, team_labels):
                 result[str(end)][team]={'value':None,'status':'unreadable_or_ambiguous','candidates':candidates}
     marker_candidates=[]
     for team in team_labels:
-        labels=[t for t in tokens if t['normalized']==team.upper()]
+        team_norm=_normalize_label(team)
+        labels=[t for t in tokens if t['normalized']==team_norm]
         for token in tokens:
             text=token['text'].replace(' ','')
             if not re.fullmatch(r'[0-9]*>',text):continue

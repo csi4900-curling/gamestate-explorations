@@ -105,13 +105,19 @@ def edit_hog_handle(parameters,panel,target_native_px,maximum_house_drift_px,hou
         gradient=np.einsum('ni,nij->nj',q/np.maximum(radius[:,None],1e-12),derivative)
         return (radius-radii)/np.maximum(np.linalg.norm(gradient,axis=1),1e-12)
     def objective(x):
-        b=predict(x)
-        return float(np.sum((b[-1]-target)**2)+.0001*np.mean(normal_errors(b[:n],reference_H)**2))
+        try:
+            b=predict(x)
+            return float(np.sum((b[-1]-target)**2)+.0001*np.mean(normal_errors(b[:n],reference_H)**2))
+        except (ValueError,np.linalg.LinAlgError):
+            return 1e12
     def constraints(x):
-        b=predict(x);H=np.linalg.inv(matrix(x))
-        return np.r_[limit**2-normal_errors(b[:n],reference_H)**2,
-                     limit**2-normal_errors(reference[:n],H)**2,
-                     .05**2-np.sum((b[-2]-reference[-2])**2)]
+        try:
+            b=predict(x);H=np.linalg.inv(matrix(x))
+            return np.r_[limit**2-normal_errors(b[:n],reference_H)**2,
+                         limit**2-normal_errors(reference[:n],H)**2,
+                         .05**2-np.sum((b[-2]-reference[-2])**2)]
+        except (ValueError,np.linalg.LinAlgError):
+            return np.full(2*n+1,-1e6)
     # Exact closest-ellipse verification uses maintained OpenCV, independently
     # of the smooth normal-distance approximation used by the optimiser.
     dense_angles=np.linspace(0,2*math.pi,721,endpoint=False)
@@ -143,8 +149,11 @@ def edit_hog_handle(parameters,panel,target_native_px,maximum_house_drift_px,hou
         except (ValueError,cv2.error,np.linalg.LinAlgError,FloatingPointError):pass
     limits=np.array([LIMITS[k] for k in keys])/scale[:,None]
     def warm_residual(x):
-        b=predict(x)
-        return np.r_[normal_errors(b[:n],reference_H),(b[-2]-reference[-2])*50,(b[-1]-target)*30]
+        try:
+            b=predict(x)
+            return np.r_[normal_errors(b[:n],reference_H),(b[-2]-reference[-2])*50,(b[-1]-target)*30]
+        except (ValueError,np.linalg.LinAlgError):
+            return np.full(n+4,1e6)
     warm=least_squares(warm_residual,initial,bounds=limits.T,x_scale='jac',max_nfev=150)
     for fraction in [1.,.5,.25,.125,.0625]:retain_feasible(initial+fraction*(warm.x-initial))
     result=minimize(objective,warm.x,method='SLSQP',bounds=limits,
@@ -153,23 +162,28 @@ def edit_hog_handle(parameters,panel,target_native_px,maximum_house_drift_px,hou
     retain_feasible(result.x)
     # A final infeasible trial must not discard earlier feasible progress.
     for fraction in [.5,.25,.125,.0625,.03125]:retain_feasible(initial+fraction*(result.x-initial))
+    converged=bool(result.success)
     if best_metrics[2]>1.:
+        pre_fallback=best_metrics[2]
         fallback=minimize(objective,initial,method='SLSQP',bounds=limits,
             constraints=[{'type':'ineq','fun':constraints}],callback=retain_feasible,
             options={'maxiter':150,'ftol':1e-7})
         retain_feasible(fallback.x)
         for fraction in [.5,.25,.125,.0625,.03125]:retain_feasible(initial+fraction*(fallback.x-initial))
+        if best_metrics[2]<pre_fallback-1e-7 or not converged:
+            converged=bool(fallback.success)
     movement=float(np.linalg.norm(predict(best)[-1]-predict(initial)[-1]))
     return {'parameters':dict(zip(keys,map(float,best*scale))),
             'pointer_error_px':best_metrics[2],'maximum_house_contour_error_px':best_metrics[0],
             'centre_drift_px':best_metrics[1],'house_contour_limit_px':limit,
             'house_protection_kind':'symmetric_distance_to_visible_ring_contours',
             'actual_hog_movement_px':movement,'target_reached':best_metrics[2]<=1.,
-            'accepted':movement>1e-7,'optimizer_converged':bool(result.success),
+            'accepted':movement>1e-7,'optimizer_converged':converged,
             'scope':'Operator template editing constraints in image pixels; not independent physical accuracy.'}
 
 
 DIRECT_HANDLE_KEYS = ('left', 'right', 'play', 'behind', 'hog')
+DIRECT_FIT_MAX_ERROR_PX = 12.0
 
 
 def _direct_world(panel):
@@ -195,13 +209,18 @@ def direct_homography_panel(handles, panel):
     if not isinstance(handles, dict) or set(handles) != set(DIRECT_HANDLE_KEYS):
         raise ValueError('Supply the five direct handles: left, right, play, behind, hog')
     cleaned = {}
+    x_lo, x_hi = (-64.0, 1024.0) if panel == 'left' else (896.0, 1984.0)
     for key in DIRECT_HANDLE_KEYS:
         pt = handles[key]
         if not isinstance(pt, (list, tuple)) or len(pt) != 2:
             raise ValueError('Invalid direct handle coordinate: ' + key)
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in pt):
+            raise ValueError('Invalid direct handle coordinate: ' + key)
         x, y = float(pt[0]), float(pt[1])
         if not (math.isfinite(x) and math.isfinite(y)):
             raise ValueError('Non-finite direct handle coordinate: ' + key)
+        if not (x_lo <= x <= x_hi and -64.0 <= y <= 1144.0):
+            raise ValueError('Direct handle coordinate out of panel bounds: ' + key)
         cleaned[key] = [x, y]
 
     world_map = _direct_world(panel)
@@ -220,6 +239,10 @@ def direct_homography_panel(handles, panel):
         K = np.array([[focal, 0.0, cx], [0.0, focal, cy], [0.0, 0.0, 1.0]])
         R = cv2.Rodrigues(v[:3])[0]
         t = v[3:6]
+        # Orient the +Z column so the camera lies above the ice (C[2] > 0),
+        # supporting both left-handed standard (Y > 0) and right-handed oblique (Y < 0) frames.
+        if float(-(R[:, 2] @ t)) < 0.0:
+            R = np.column_stack([R[:, 0], R[:, 1], -R[:, 2]])
         P = K @ np.column_stack([R, t])
         plane = P[:, [0, 1, 3]]
         return P, K, R, t, plane
@@ -274,13 +297,28 @@ def direct_homography_panel(handles, panel):
     if np.min(np.c_[extent, np.ones(len(extent))] @ plane[2]) <= 0:
         raise ValueError('The visible house and hog line must be in front of the camera')
 
+    predicted_handles = project(plane, world_xy)
+    handle_errors_px = np.linalg.norm(predicted_handles - px_xy, axis=1)
+    max_error_px = float(np.max(handle_errors_px))
+
+    reasons = []
+    if max_error_px > DIRECT_FIT_MAX_ERROR_PX:
+        reasons.append(f'Direct handles fail the physical pinhole fit ({max_error_px:.2f} px > {DIRECT_FIT_MAX_ERROR_PX:.1f} px)')
+    if not np.isfinite(C).all() or float(C[2]) <= 0.0:
+        reasons.append('Fitted camera is not above the ice plane')
+    # Check that +Z projects visually upward (dy/dz < 0 in image coordinates) at the tee.
+    dy_dz_num = float(P[1, 2] * P[2, 3] - P[2, 2] * P[1, 3])
+    if dy_dz_num >= 0.0:
+        reasons.append('Fitted camera vertical axis does not project upward in the image')
+
     result = {
         'panel': panel,
-        'status': 'checks_passed',
-        'reasons': [],
+        'status': 'rejected' if reasons else 'checks_passed',
+        'reasons': reasons,
         'calibration_origin': 'Operator-positioned 4-point ring + hog direct homography; visual alignment only',
         'calibration_method': 'operator_template_alignment_v1',
         'direct_handles': cleaned,
+        'direct_fit_max_error_px': max_error_px,
         'template_dimensions_m': {'ring_radii': [1.829, 1.219, .610], 'tee_to_hog': 6.401},
         'H_normalized_source_to_local_m': (H @ np.diag([3., 3., 1.])).tolist(),
         'fit_points': [],

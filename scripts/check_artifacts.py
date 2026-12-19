@@ -8,9 +8,34 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "prototype"))
-from cross_view import connect
-from pre_gate_geometry import audit_path
-from reproduce import differences
+ARCHIVED_REQUIRED_FILES = [
+    "prototype/cross_view.py",
+    "prototype/pre_gate_geometry.py",
+    "prototype/stone-accuracy/protocol.json",
+    "prototype/body-localization/results.json",
+    "prototype/throw-analysis/predictions.json",
+    "prototype/cross-view/results.json",
+    "prototype/pre-gate-audit/results.json",
+]
+missing_archived = [p for p in ARCHIVED_REQUIRED_FILES if not (ROOT / p).is_file()]
+if missing_archived:
+    sys.stderr.write(
+        "scripts/check_artifacts.py requires archived pre-consolidation modules and "
+        "experiment artifacts (git history through commit 1e6c5e8). Missing: "
+        + ", ".join(missing_archived)
+        + "\n"
+    )
+    raise SystemExit(2)
+try:
+    from cross_view import connect
+    from pre_gate_geometry import audit_path
+    from reproduce import differences
+except ModuleNotFoundError as exc:
+    sys.stderr.write(
+        "scripts/check_artifacts.py requires archived pre-consolidation dependency "
+        f"{exc.name!r} (git history through commit 1e6c5e8).\n"
+    )
+    raise SystemExit(2) from None
 
 
 def read(path):

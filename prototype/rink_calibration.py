@@ -38,6 +38,36 @@ def evidence_digest(record):
                                      allow_nan=False).encode()).hexdigest()
 
 
+def record_digest(record):
+    panels = {}
+    for name, panel in sorted(record['panels'].items()):
+        frame = panel['frame']
+        panels[name] = {
+            'panel': panel.get('panel'),
+            'evidence_sha256': panel['evidence_sha256'],
+            'frame': {
+                'image_sha256': frame['image_sha256'],
+                'frame_index': frame.get('frame_index'),
+                'time_s': frame.get('time_s'),
+            },
+        }
+    payload = {
+        'source_sha256': record['source_sha256'],
+        'valid_interval_s': record['valid_interval_s'],
+        'reviewer': record.get('reviewer'),
+        'operator_kind': record.get('operator_kind'),
+        'panels': panels,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':'),
+                                     allow_nan=False).encode()).hexdigest()
+
+
+def verify_sealed_record(record):
+    if 'record_sha256' in record and record['record_sha256'] != record_digest(record):
+        raise ValueError('Calibration record metadata changed; inspect and re-confirm this calibration')
+    return True
+
+
 def verify_sealed_panel(record):
     if record.get('evidence_sha256') != evidence_digest(record):
         raise ValueError('Calibration evidence changed or needs a checked revision; inspect and preview it again')
@@ -259,16 +289,7 @@ def fit_panel(spec, panel):
     }
     # Overlay all nominal rings/axes/hog. Visibility is left to the source frame;
     # drawing an overlay is a review aid, never additional calibration evidence.
-    lines = []
-    sign = -1 if panel == 'left' else 1
-    for radius in [1.829, 1.219, .610]:
-        angles = np.linspace(0, 2 * math.pi, 181)
-        world = radius * np.c_[np.cos(angles), np.sin(angles)]
-        lines.append((project(inv, world) / CANONICAL_SIZE).tolist())
-    for a, b in [([-2., 0.], [2., 0.]), ([0., -2.], [0., sign * 8.]),
-                 ([-2., sign * 6.401], [2., sign * 6.401])]:
-        lines.append((project(inv, [a, b]) / CANONICAL_SIZE).tolist())
-    result['overlay_lines_normalized'] = _overlay(H,panel)
+    result['overlay_lines_normalized'] = _overlay(H, panel)
     result['evidence_sha256'] = evidence_digest(result)
     return result
 
@@ -312,14 +333,17 @@ def load_bundle(path, source_sha256=None, interval=None):
         raise ValueError('Calibration belongs to another source')
     validate_interval(bundle['calibrations'], interval or bundle['source_interval_s'], source_sha256)
     for asset in bundle['calibrations']:
+        verify_sealed_record(asset)
         for name, panel in asset['panels'].items():
             # The confirmed mapping is authoritative. Re-running a nonlinear
             # optimizer here changes the experiment and can drift across SciPy
             # builds. Verify its sealed evidence; never recalibrate at load time.
+            if panel.get('panel') != name:
+                raise ValueError(f'Calibration panel mismatch: expected {name}, got {panel.get("panel")}')
             verify_sealed_panel(panel)
             frame = panel['frame']
             image = (path.parent / frame['image_path']).resolve()
-            if not image.is_relative_to(path.parent.resolve()) or digest(image) != frame['image_sha256']:
+            if not image.is_relative_to(path.parent.resolve()) or not image.is_file() or digest(image) != frame['image_sha256']:
                 raise ValueError('Calibration anchor image is missing, changed, or outside the bundle')
     return bundle
 
@@ -392,10 +416,12 @@ def fit_markings_panel(spec, panel):
         if not fit_axis or len(check_axis)<2:
             raise ValueError('Long-range curve calibration requires centre-line fit points and at least two separate centre-line checks; ring arcs and unlabelled parallel guides alone are insufficient')
     exact=[p for p in observations[:n] if p[1] is not None]
+    initial=None
     if len(exact)>=4 and np.linalg.matrix_rank(np.c_[[p[1] for p in exact],np.ones(len(exact))])==3:
         G,_=cv2.findHomography(np.array([p[1] for p in exact]),np.array([p[0] for p in exact]),0)
-        initial=np.linalg.inv(G)
-    else:
+        if G is not None and np.isfinite(G).all() and abs(np.linalg.det(G))>=1e-10:
+            initial=np.linalg.inv(G)
+    if initial is None:
         # Ellipse only seeds the optimization. No ellipse centre is declared to
         # be the tee, and no automatically detected paint or stone is admitted.
         groups=[(m,[p[0] for p in observations[:n] if p[2] is not None and p[2]['id']==m['id']])
@@ -425,12 +451,13 @@ def fit_markings_panel(spec, panel):
     def guide_errors(H,p):
         return _guide_errors(H,p[8:],guides)
     def errors(H, obs):
-        pixel_errors=[];metric_errors=[]
+        pixel_errors=[];pixel_norms=[];metric_errors=[]
+        inv_H=np.linalg.inv(H)
         for px,world,feature in obs:
             if world is not None:
-                pe=project(np.linalg.inv(H),[world])[0]-px
+                pe=project(inv_H,[world])[0]-px
                 me=float(np.linalg.norm(project(H,[px])[0]-world))
-                pixel_errors.extend(pe);metric_errors.append(me)
+                pixel_errors.extend(pe);pixel_norms.append(float(np.hypot(pe[0],pe[1])));metric_errors.append(me)
             else:
                 q=project(H,[px,px+[.5,0],px-[.5,0],px+[0,.5],px-[0,.5]])
                 if feature['kind']=='ring':
@@ -438,8 +465,9 @@ def fit_markings_panel(spec, panel):
                 else:
                     values=q[:,0 if feature['kind']=='x' else 1]-feature['value_m']
                 scale=np.linalg.norm([values[1]-values[2],values[3]-values[4]])
-                pixel_errors.append(values[0]/max(scale,1e-9));metric_errors.append(abs(float(values[0])))
-        return np.asarray(pixel_errors),metric_errors
+                err=values[0]/max(scale,1e-9)
+                pixel_errors.append(err);pixel_norms.append(abs(float(err)));metric_errors.append(abs(float(values[0])))
+        return np.asarray(pixel_errors),pixel_norms,metric_errors
     def residual(p):
         try:
             H=np.linalg.inv(matrix(p))
@@ -450,20 +478,20 @@ def fit_markings_panel(spec, panel):
     H=np.linalg.inv(matrix(opt.x))
     origin,x_axis,y_axis=project(np.linalg.inv(H),[[0.,0.],[.1,0.],[0.,.1]])
     if x_axis[0]<=origin[0] or y_axis[1]<=origin[1]:raise ValueError('Rink axes are reversed; inspect the selected markings')
-    fit_px,fit_m=errors(H,observations[:n]);check_px,check_m=errors(H,observations[n:])
+    _,fit_norms,fit_m=errors(H,observations[:n]);_,check_norms,check_m=errors(H,observations[n:])
     reasons=[]
     rank=int(np.linalg.matrix_rank(opt.jac))
     if rank<len(params):reasons.append('Static markings do not identify all camera-plane parameters')
     guide_px=guide_errors(H,opt.x)
     if len(guide_px) and max(abs(guide_px))>POLICY['maximum_fit_error_px_at_1080p']:reasons.append('Parallel guide lines disagree with fitted rink markings')
-    if max(abs(fit_px))>POLICY['maximum_fit_error_px_at_1080p']:reasons.append('Fit markings disagree with one mapping')
-    if max(abs(check_px))>POLICY['maximum_check_error_px_at_1080p']:reasons.append('Withheld markings fail the image reprojection check')
+    if max(fit_norms)>POLICY['maximum_fit_error_px_at_1080p']:reasons.append('Fit markings disagree with one mapping')
+    if max(check_norms)>POLICY['maximum_check_error_px_at_1080p']:reasons.append('Withheld markings fail the image reprojection check')
     if max(check_m)>POLICY['maximum_check_error_m']:reasons.append('Withheld markings fail the metric residual check')
     rows=[]
     for row,obs in zip(fit+checks,observations):
-        pe,me=errors(H,[obs])
+        _,pn,me=errors(H,[obs])
         rows.append({'landmark_id':row.get('landmark_id',row.get('feature_id')),
-                     'use':'fit' if len(rows)<n else 'check','reprojection_error_px_at_1080p':float(np.linalg.norm(pe)),
+                     'use':'fit' if len(rows)<n else 'check','reprojection_error_px_at_1080p':pn[0],
                      'local_error_m':me[0], 'metric_error_kind':'point_distance' if obs[1] is not None else 'distance_to_marking'})
     bounded_pixels=np.array([px for px,world,feature in observations if world is not None or feature['kind']!='x'])
     hull=cv2.convexHull(bounded_pixels.astype('float32')).reshape(-1,2)
@@ -474,7 +502,7 @@ def fit_markings_panel(spec, panel):
             'projection_scope':'perspective_constrained' if vp is not None else 'landmark_hull_only',
             'image_hull_normalized':(hull/CANONICAL_SIZE).tolist(),'checks':rows,
             'maximum_check_error_m':float(max(check_m)),
-            'maximum_check_reprojection_px_at_1080p':float(max(abs(check_px))),
+            'maximum_check_reprojection_px_at_1080p':float(max(check_norms)),
             'absolute_accuracy_verified':False,'calibration_origin':'Explicit operator-classified static rink curves/lines; not learned predictions',
             'landmark_convention':'Nominal outer ring radii and house-facing hog edge. Tee origin, +x camera-right, +y foreground.',
             'policy':POLICY,'overlay_lines_normalized':_overlay(H,panel),

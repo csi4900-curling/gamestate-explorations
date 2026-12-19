@@ -86,6 +86,34 @@ class RinkCoordinateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             rink_position([float("nan"), 0], panel="left", role="departure", hog_y_m=HOG)
 
+    def test_lateral_sign_requires_exact_unit_magnitude(self):
+        for bad in (0, 0.5, 2.0, -2.0, float("nan"), float("inf"), True, False):
+            with self.assertRaises(ValueError):
+                rink_position([0.5, -4.0], panel="left", role="departure",
+                              hog_y_m=HOG, lateral_sign=bad)
+        self.assertEqual(
+            rink_position([0.5, -4.0], panel="left", role="departure",
+                          hog_y_m=HOG, lateral_sign=1)[0],
+            0.5,
+        )
+
+    def test_handoff_from_rink_rejects_nonfinite_coords_and_sanitizes_time(self):
+        import json
+        for a, b in (
+            ([float("nan"), 10.0], [0.0, 12.0]),
+            ([0.0, 10.0], [float("inf"), 12.0]),
+            ([0.0, float("-inf")], [0.0, 12.0]),
+        ):
+            with self.assertRaises(ValueError):
+                handoff_from_rink(a, b, departure_time_s=1.0, receiving_time_s=2.0)
+
+        res = handoff_from_rink([0.0, 10.0], [0.5, 11.0],
+                                departure_time_s=float("nan"), receiving_time_s=2.0)
+        self.assertIsNone(res["gap_s"])
+        self.assertIsNone(res["implied_speed_m_s"])
+        self.assertEqual(res["spatial_consistency"], "missing_or_nonpositive_time")
+        json.dumps(res, allow_nan=False)
+
 
 if __name__ == "__main__":
     unittest.main()

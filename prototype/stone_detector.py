@@ -9,6 +9,30 @@ import hashlib
 import time
 
 
+def _normalize_device_spec(device):
+    spec = str(device).strip().lower()
+    if spec.isdigit():
+        return ('cuda', int(spec))
+    if ':' in spec:
+        dev_type, idx = spec.split(':', 1)
+        return (dev_type, int(idx) if idx.isdigit() else idx)
+    return (spec, None)
+
+
+def _device_matches(requested, actual):
+    req_type, req_index = _normalize_device_spec(requested)
+    if hasattr(actual, 'type'):
+        actual_type = str(actual.type).lower()
+        actual_index = getattr(actual, 'index', None)
+    else:
+        actual_type, actual_index = _normalize_device_spec(actual)
+    return actual_type == req_type and (req_index is None or actual_index == req_index)
+
+
+def _normalize_class_names(names):
+    return {int(k): str(v) for k, v in names.items()}
+
+
 class StoneDetector:
     def __init__(self, checkpoint, *, device='cpu', threads=4, backend='pytorch', export=None, head='checkpoint'):
         if head not in ('checkpoint', 'end2end', 'conventional'):
@@ -17,9 +41,14 @@ class StoneDetector:
             raise ValueError('Explicit head selection currently requires PyTorch; static exports retain their exported head')
         if not isinstance(threads, int) or isinstance(threads, bool) or threads < 1:
             raise ValueError('Detector threads must be a positive integer')
+        if backend == 'pytorch':
+            if not isinstance(device, str) or not device.strip():
+                raise ValueError('PyTorch detector backend requires an explicit non-empty device string')
+            device = device.strip()
         import torch
         import ultralytics
         from ultralytics import YOLO
+        self.backend = backend
         self.threads = threads
         self.model = YOLO(str(checkpoint))
         self.requested_head = None if head == 'checkpoint' else head == 'end2end'
@@ -29,6 +58,8 @@ class StoneDetector:
         self.imgsz = self.model.ckpt.get('train_args', {}).get('imgsz')
         if self.imgsz is None:
             raise ValueError('Checkpoint must declare inference input size or adapter must be explicitly configured')
+        checkpoint_names = _normalize_class_names(self.model.names)
+        self._checkpoint_names = None
         self.provenance = {'backend': 'ultralytics.YOLO.predict', 'ultralytics': ultralytics.__version__,
                            'torch': torch.__version__, 'device': device, 'threads': threads,
                            'checkpoint_sha256': hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest(),
@@ -50,7 +81,13 @@ class StoneDetector:
             self.imgsz = shape[2:]
             self.device = 'intel:gpu'
             self.requested_execution_device = 'GPU'
+            self._checkpoint_names = checkpoint_names
             self.model = YOLO(str(export), task='detect')
+            if self.model.names is not None and _normalize_class_names(self.model.names) != self._checkpoint_names:
+                raise ValueError(
+                    f'OpenVINO export class names {_normalize_class_names(self.model.names)} '
+                    f'do not match checkpoint class names {self._checkpoint_names}'
+                )
             self.provenance.update(backend='ultralytics.YOLO.predict/openvino_gpu',device=self.device,
                 openvino=ov.__version__, device_name=core.get_property('GPU','FULL_DEVICE_NAME'),
                 imgsz=self.imgsz,imgsz_source='static OpenVINO exported input shape',
@@ -69,6 +106,22 @@ class StoneDetector:
         torch.set_num_threads(self.threads)
         self._effective_threads = torch.get_num_threads()
 
+    def _verify_pytorch_device(self):
+        predictor = getattr(self.model, 'predictor', None)
+        actual = getattr(predictor, 'device', None)
+        if actual is None and predictor is not None:
+            pred_model = getattr(predictor, 'model', None)
+            actual = getattr(pred_model, 'device', None)
+            if actual is None and pred_model is not None and hasattr(pred_model, 'parameters'):
+                try:
+                    actual = next(pred_model.parameters()).device
+                except StopIteration:
+                    actual = None
+        if actual is None:
+            raise RuntimeError(f'Cannot verify PyTorch execution device for requested device {self.device!r}')
+        if not _device_matches(self.device, actual):
+            raise RuntimeError(f'Requested PyTorch device {self.device!r} but actual execution device is {actual!r}')
+
     def detect(self, frame, *, confidence=0.25):
         import torch
         started = time.perf_counter()
@@ -85,8 +138,17 @@ class StoneDetector:
             raise RuntimeError('Requested detector head was not selected by the upstream predictor')
         if self.requested_execution_device:
             execution = self.model.predictor.model.backend.ov_compiled_model.get_property('EXECUTION_DEVICES')
-            if not any(str(d).startswith(self.requested_execution_device) for d in execution):
-                raise RuntimeError(f'Requested GPU but execution devices are {execution}')
+            if not execution or not all(str(d).startswith(self.requested_execution_device) for d in execution):
+                raise RuntimeError(f'Requested {self.requested_execution_device} but execution devices are {execution}')
+        elif getattr(self, 'backend', 'pytorch') == 'pytorch':
+            self._verify_pytorch_device()
+        checkpoint_names = getattr(self, '_checkpoint_names', None)
+        if checkpoint_names is not None:
+            actual_names = getattr(self.model, 'names', None)
+            if actual_names is None and getattr(self.model, 'predictor', None) is not None:
+                actual_names = getattr(getattr(self.model.predictor, 'model', None), 'names', None)
+            if actual_names is None or _normalize_class_names(actual_names) != checkpoint_names:
+                raise RuntimeError(f'OpenVINO export class names {actual_names} do not match checkpoint class names {checkpoint_names}')
         boxes = []
         for xyxy, score, cls in zip(prediction.boxes.xyxy.cpu().tolist(),
                                    prediction.boxes.conf.cpu().tolist(), prediction.boxes.cls.cpu().tolist()):

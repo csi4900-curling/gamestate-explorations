@@ -5,7 +5,6 @@ benchmark stone labels or diagram positions. Camera intrinsics/stone heights are
 assumptions, not measured parameters; output positions remain provisional.
 """
 from __future__ import annotations
-import cv2
 import numpy as np
 
 
@@ -67,20 +66,56 @@ def conditional_camera(H,region,aspect=1.,principal_shift=(0.,0.)):
     focal=np.sqrt(f2);K=np.array([[aspect*focal,0,cx],[0,focal,cy],[0,0,1.]])
     B=np.linalg.inv(K)@M;scale=2/(np.linalg.norm(B[:,0])+np.linalg.norm(B[:,1]));r1=B[:,0]*scale;r2=B[:,1]*scale
     dot=abs(float(r1@r2));norm_error=abs(float(np.linalg.norm(r1)-np.linalg.norm(r2)))
-    # Image-right/image-down plane coordinates use the opposite normal for above-ice height.
-    up=-np.cross(r1,r2);up/=np.linalg.norm(up)
-    camera=-np.linalg.inv(np.column_stack([r1,r2,up]))@(B[:,2]*scale)
-    if not np.isfinite(camera).all() or camera[2]<=0:return None,{'status':'inconsistent','reason':'Camera is nonfinite or not above the ice plane'}
-    vertical=K@up/scale
-    return {'plane':M,'vertical':vertical}, {'status':'conditional','focal_y_px':float(focal),'principal_point_px':[cx,cy],
-          'assumed_pixel_aspect':aspect,'camera_centre_m':camera.tolist(),'orthogonality_residual':dot,'axis_norm_difference':norm_error,
-          'quality_rejection_applied':False,'physical_accuracy_validated':False,
-          'assumptions':'Zero skew, principal point at panel centre, square pixels by default, no lens distortion. Not an independently calibrated 3D camera.'}
+    # Orient vertical normal (+Z) so the camera lies above the ice plane (camera[2] > 0),
+    # supporting both standard Y > 0 and oblique Y < 0 camera placements.
+    up = np.cross(r1, r2)
+    up_norm = float(np.linalg.norm(up))
+    if not np.isfinite(up_norm) or up_norm < 1e-12:
+        return None, {'status': 'inconsistent', 'reason': 'Degenerate plane orientation'}
+    up = up / up_norm
+    t_scaled = B[:, 2] * scale
+    camera = -np.linalg.inv(np.column_stack([r1, r2, up])) @ t_scaled
+    if np.isfinite(camera).all() and camera[2] < 0:
+        up = -up
+        camera = -np.linalg.inv(np.column_stack([r1, r2, up])) @ t_scaled
+    if not np.isfinite(camera).all() or camera[2] <= 0:
+        return None, {'status': 'inconsistent', 'reason': 'Camera is nonfinite or not above the ice plane'}
+    vertical = K @ up / scale
+    return {'plane': M, 'vertical': vertical}, {'status': 'conditional', 'focal_y_px': float(focal), 'principal_point_px': [cx, cy],
+          'assumed_pixel_aspect': aspect, 'camera_centre_m': camera.tolist(), 'orthogonality_residual': dot, 'axis_norm_difference': norm_error,
+          'quality_rejection_applied': False, 'physical_accuracy_validated': False,
+          'assumptions': 'Zero skew, principal point at panel centre, square pixels by default, no lens distortion. Not an independently calibrated 3D camera.'}
 
 
-def height_correct(camera,pixel,height):
-    M=camera['plane'].copy();M[:,2]+=height*camera['vertical']
-    return project(np.linalg.inv(M),[pixel])[0]
+def is_in_front_of_camera(camera, xy, height=0.0, *, min_depth=1e-6):
+    """Verify positive depth relative to the tee (0, 0, 0, 1) (cheirality check)."""
+    plane = np.asarray(camera['plane'], dtype=np.float64)
+    vertical = np.asarray(camera['vertical'], dtype=np.float64)
+    tee_depth = float(plane[2, 2])
+    if not np.isfinite(tee_depth) or abs(tee_depth) <= min_depth:
+        return False
+    pt_depth = float(plane[2, 0] * xy[0] + plane[2, 1] * xy[1] + height * vertical[2] + plane[2, 2])
+    if not np.isfinite(pt_depth):
+        return False
+    return (pt_depth * tee_depth > 0.0) and (abs(pt_depth) > min_depth)
+
+
+def _plane_depth_positive(plane, xy, *, min_depth=1e-6):
+    tee_depth = float(plane[2, 2])
+    if not np.isfinite(tee_depth) or abs(tee_depth) <= min_depth:
+        return False
+    pt_depth = float(plane[2, 0] * xy[0] + plane[2, 1] * xy[1] + plane[2, 2])
+    if not np.isfinite(pt_depth):
+        return False
+    return (pt_depth * tee_depth > 0.0) and (abs(pt_depth) > min_depth)
+
+
+def height_correct(camera, pixel, height):
+    M = camera['plane'].copy(); M[:, 2] += height * camera['vertical']
+    xy = project(np.linalg.inv(M), [pixel])[0]
+    if not is_in_front_of_camera(camera, xy, height):
+        raise ValueError('Pixel projects behind the camera (above the horizon)')
+    return xy
 
 
 def transported_reference_camera(reference_H,current_H,region):
@@ -103,22 +138,49 @@ def transported_reference_camera(reference_H,current_H,region):
 
 
 def localize(H,pixel,region,kind,camera_prior=None, *, heights_m=None):
-    ratio,_=local_shape(H,pixel);raw=project(H,[pixel])[0]
-    height=feature_heights(heights_m)['cap_with_body_support' if kind=='cap_with_body_support' else 'body_box_center']
     camera,diagnostic=(camera_prior['camera'],camera_prior['diagnostic']) if camera_prior is not None else conditional_camera(H,region)
+    try:
+        plane_H=np.linalg.inv(H)
+        raw=project(H,[pixel])[0]
+    except (ValueError,np.linalg.LinAlgError,FloatingPointError):
+        return None,{'status':'unavailable','reason':'Pixel projects behind or onto the camera horizon','camera':diagnostic}
+    if not _plane_depth_positive(plane_H,raw):
+        return None,{'status':'unavailable','reason':'Pixel projects behind the camera (above the horizon)','camera':diagnostic}
+    ratio,_=local_shape(H,pixel)
+    height=feature_heights(heights_m)['cap_with_body_support' if kind=='cap_with_body_support' else 'body_box_center']
     if camera is not None:
-        xy=height_correct(camera,pixel,height);alternatives=[]
-        for h in [height-.02,height+.02]:alternatives.append(height_correct(camera,pixel,h))
+        try:
+            xy=height_correct(camera,pixel,height)
+        except (ValueError,np.linalg.LinAlgError,FloatingPointError):
+            return None,{'status':'unavailable','reason':'Pixel projects behind the camera (above the horizon)','camera':diagnostic}
+        alternatives=[]
+        for h in [height-.02,height+.02]:
+            try:
+                alternatives.append(height_correct(camera,pixel,h))
+            except (ValueError,np.linalg.LinAlgError,FloatingPointError):
+                pass
         if camera_prior is not None:
-            alternatives.extend(height_correct(c,pixel,height) for c in camera_prior['alternatives'])
+            for c in camera_prior['alternatives']:
+                try:
+                    alternatives.append(height_correct(c,pixel,height))
+                except (ValueError,np.linalg.LinAlgError,FloatingPointError):
+                    pass
         else:
             for aspect in [.9,1.1]:
                 c,_=conditional_camera(H,region,aspect=aspect)
-                if c is not None:alternatives.append(height_correct(c,pixel,height))
+                if c is not None:
+                    try:
+                        alternatives.append(height_correct(c,pixel,height))
+                    except (ValueError,np.linalg.LinAlgError,FloatingPointError):
+                        pass
             for shift in [(-.05,0),(.05,0),(0,-.05),(0,.05)]:
                 c,_=conditional_camera(H,region,principal_shift=shift)
-                if c is not None:alternatives.append(height_correct(c,pixel,height))
-        sensitivity=max(float(np.linalg.norm(p-xy)) for p in alternatives)
+                if c is not None:
+                    try:
+                        alternatives.append(height_correct(c,pixel,height))
+                    except (ValueError,np.linalg.LinAlgError,FloatingPointError):
+                        pass
+        sensitivity=max((float(np.linalg.norm(p-xy)) for p in alternatives),default=0.0)
         return xy,{'status':'conditional_height_corrected','height_m':height,'uncorrected_position_m':raw.tolist(),
                    'height_intrinsics_sensitivity_m':sensitivity,'sensitivity_note':camera_prior.get('uncertainty_scope','One-at-a-time ±2 cm feature height, ±10% pixel aspect, ±5% panel principal-point shifts. Not a confidence interval or total error bound.') if camera_prior is not None else 'One-at-a-time ±2 cm feature height, ±10% pixel aspect, ±5% panel principal-point shifts. Not a confidence interval or total error bound.', 'camera':diagnostic}
     if ratio>=.75 and kind=='body_outline':

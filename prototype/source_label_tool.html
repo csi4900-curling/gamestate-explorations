@@ -38,7 +38,7 @@ function paint(){const t=$('#throws');t.innerHTML='<tr><th>#</th><th>Release (s)
  state.throws.sort((a,b)=>a.release_time_s-b.release_time_s).forEach((r,i)=>{const tr=document.createElement('tr');if(r===selected)tr.className='active';
   const n=document.createElement('td');n.textContent=i+1;tr.append(n,timeCell(r,'release_time_s'),timeCell(r,'stopped_time_s'),cell(r,'colour','select',['','red','yellow']),
    cell(r,'turns','number','0.25'),cell(r,'direction','select',['','clockwise','counterclockwise']),cell(r,'end','number'),cell(r,'unsure','check'),cell(r,'note','text'));
-  const d=document.createElement('td'),x=document.createElement('button');x.textContent='✕';x.onclick=()=>{if(confirm('Delete throw '+(i+1)+'?')){state.throws.splice(state.throws.indexOf(r),1);save();paint()}};d.append(x);tr.append(d);
+  const d=document.createElement('td'),x=document.createElement('button');x.textContent='✕';x.onclick=()=>{if(confirm('Delete throw '+(i+1)+'?')){state.throws.splice(state.throws.indexOf(r),1);if(selected===r)selected=null;save();paint()}};d.append(x);tr.append(d);
   tr.onclick=e=>{if(e.target.tagName==='TD'){selected=r;paint()}};t.append(tr)});
  const e=$('#ends');e.innerHTML='<tr><th>End</th><th>Read at (s)</th><th>Red</th><th>Yellow</th><th>Note</th><th></th></tr>';
  state.ends.forEach(r=>{const tr=document.createElement('tr');tr.append(cell(r,'end','number'),timeCell(r,'read_time_s'),cell(r,'red','number'),cell(r,'yellow','number'),cell(r,'note','text'));
@@ -49,11 +49,15 @@ $('#addThrow').onclick=addThrow;$('#addEnd').onclick=addEnd;$('#speed').onchange
 $('#file').onchange=()=>{const f=$('#file').files[0];if(!f)return;selected=null;state={schema_version:state.schema_version,video:null,throws:[],ends:[]};paint();video.src=URL.createObjectURL(f);
  video.onloadedmetadata=()=>{const info={name:f.name,size_bytes:f.size,duration_s:video.duration,width:video.videoWidth,height:video.videoHeight};
   const stored=localStorage.getItem(KEY+':'+sourceKey(info))||localStorage.getItem(KEY+':'+f.name);
-  const saved=stored&&JSON.parse(stored);
-  if(saved?.video&&sourceKey(saved.video)===sourceKey(info)&&confirm('Continue the labels saved in this browser for '+f.name+'?')){state=saved;$('#reviewer').value=state.reviewer||''}
-  state.video=info;save();paint()}};
-$('#load').onchange=async()=>{const f=$('#load').files[0];if(!f)return;const loaded=JSON.parse(await f.text());
- if(loaded.schema_version!==state.schema_version){alert('Not a label file from this tool');return}
+  let saved=null;
+  if(stored){try{saved=JSON.parse(stored)}catch(e){saved=null}}
+  const hasMatchingSaved=!!(saved?.video&&sourceKey(saved.video)===sourceKey(info));
+  let restored=false;
+  if(hasMatchingSaved&&confirm('Continue the labels saved in this browser for '+f.name+'?')){state=saved;$('#reviewer').value=state.reviewer||'';restored=true}
+  state.video=info;if(!hasMatchingSaved||restored)save();paint()}};
+$('#load').onchange=async()=>{const f=$('#load').files[0];if(!f)return;let loaded;
+ try{loaded=JSON.parse(await f.text())}catch(e){alert('Invalid JSON label file.');return}
+ if(!loaded||typeof loaded!=='object'||loaded.schema_version!==state.schema_version){alert('Not a label file from this tool');return}
  if(!state.video||!loaded.video||sourceKey(loaded.video)!==sourceKey(state.video)){alert('Open the matching source video before importing its labels.');return}
  selected=null;state=loaded;$('#reviewer').value=state.reviewer||'';save();paint()};
 $('#download').onclick=()=>{if(!state.video){alert('Open the source video first');return}if(!$('#reviewer').value.trim()){alert('Enter the reviewer name first');return}

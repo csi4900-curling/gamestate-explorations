@@ -387,9 +387,25 @@ setInterval(async()=>{
  // A response for a background job must not replace a newly opened form or selection.
  if(!$('setup').hidden||current?.id!==id||revision!==navigationRevision)return;
  const previousState=current.state;current=updated;
- if(current.state==='done'){eventRows=await api('/api/jobs/'+id+'/events');loadScoreAndRocks(id,navigationRevision)}
+ if(current.state==='done'){
+  eventRows=await api('/api/jobs/'+id+'/events');
+  if(!$('setup').hidden||current?.id!==id||revision!==navigationRevision)return;
+  if(!selectedEvent&&eventRows.length){
+   selectedEvent=eventRows[0].event_id;
+   desiredTime=eventRows[0].time_s??0;
+   resumePlayback=false;clipEnd=null;
+   $('selectedEvent').textContent=selectedEvent+' · crossing at '+eventRows[0].time_s.toFixed(1)+' s';
+   $('note').value=current.reviews?.[selectedEvent]?.note||'';
+   syncPredictionVisible(selectedEvent);
+  }
+  tab=current.throw_url?'throw':current.board_url?'board':'trajectory';
+  loadScoreAndRocks(id,revision);
+  prefetchHistory(id);
+ }
  if(!$('setup').hidden||current?.id!==id||revision!==navigationRevision)return;
- paintJob();if(current.state!==previousState)refresh().catch(()=>{});
+ paintJob();
+ if(current.state==='done')syncAllViewers();
+ if(current.state!==previousState)refresh().catch(()=>{});
  if(current.state==='failed')loadLogs(id);
  }catch(e){message(e.message)}finally{polling=false}
 },1500);

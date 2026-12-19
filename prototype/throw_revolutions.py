@@ -9,7 +9,6 @@ are kept strictly separate; physical_revolutions stays null until independently 
 """
 import argparse
 import json
-import math
 import time
 from pathlib import Path
 
@@ -45,10 +44,11 @@ def frame_boxes(rows, max_gap_frames):
         return {}
     out = {}
     for a, b in zip(rows[:-1], rows[1:]):
+        out[int(a[0])] = a[1:]
         gap = int(b[0] - a[0])
         if gap <= 0 or gap > max_gap_frames:
             continue
-        for k in range(gap):
+        for k in range(1, gap):
             out[int(a[0]) + k] = a[1:] + (b[1:] - a[1:]) * (k / gap)
     out[int(rows[-1][0])] = rows[-1][1:]
     return out
@@ -58,14 +58,34 @@ def registered_crops(cap, fps, boxes, first, last, settings=SETTINGS):
     frames = sorted(f for f in boxes if first <= f <= last)
     if len(frames) < 8:
         return np.empty(0), np.empty(0)
-    index = np.asarray(frames, dtype=float)
-    centre = index.mean()
-    values = np.asarray([boxes[f] for f in frames], dtype=float)
-    degree = min(settings['box_degree'], len(frames) - 1)
-    fitted = np.column_stack(
-        [np.polyval(np.polyfit(index - centre, values[:, k], degree), index - centre) for k in range(4)]
-    )
-    smooth = dict(zip(frames, fitted))
+    diffs = np.diff(frames)
+    base_step = float(np.median(diffs)) if len(diffs) else 1.0
+    gap_thresh = max(6.0, 3.0 * base_step)
+    segments = []
+    seg_start = 0
+    for idx in range(1, len(frames)):
+        if frames[idx] - frames[idx - 1] > gap_thresh:
+            segments.append(frames[seg_start:idx])
+            seg_start = idx
+    segments.append(frames[seg_start:])
+    smooth = {}
+    for seg in segments:
+        raw_vals = np.asarray([boxes[f] for f in seg], dtype=float)
+        if len(seg) < 4:
+            seg_fitted = raw_vals
+        else:
+            seg_idx = np.asarray(seg, dtype=float)
+            centre = seg_idx.mean()
+            degree = min(settings['box_degree'], len(seg) // 4, len(seg) - 1)
+            poly_vals = np.column_stack(
+                [np.polyval(np.polyfit(seg_idx - centre, raw_vals[:, k], degree), seg_idx - centre) for k in range(4)]
+            )
+            widths = np.maximum(raw_vals[:, 2] - raw_vals[:, 0], 1.0)
+            heights = np.maximum(raw_vals[:, 3] - raw_vals[:, 1], 1.0)
+            max_dev = np.maximum(16.0, 0.5 * np.maximum(widths, heights))[:, None]
+            seg_fitted = np.clip(poly_vals, raw_vals - max_dev, raw_vals + max_dev)
+        for f, val in zip(seg, seg_fitted):
+            smooth[f] = val
     cap.set(cv2.CAP_PROP_POS_FRAMES, frames[0])
     times, images = [], []
     for f in range(frames[0], frames[-1] + 1):
@@ -110,6 +130,13 @@ def registered_crops(cap, fps, boxes, first, last, settings=SETTINGS):
 
 
 def lag_curve(t, images, min_overlap_s=1.2):
+    t = np.asarray(t, dtype=float)
+    if len(t) < 2:
+        return np.empty((0, 2))
+    pos_diffs = np.diff(t)
+    pos_diffs = pos_diffs[pos_diffs > 0]
+    if len(pos_diffs) == 0:
+        return np.empty((0, 2))
     gray = np.asarray([cv2.cvtColor(i, cv2.COLOR_BGR2GRAY) for i in images], dtype=float)[:, :int(SIZE[1] * 0.7)]
     x = gray.reshape(len(t), -1)
     std = x.std(1, keepdims=True)
@@ -121,12 +148,21 @@ def lag_curve(t, images, min_overlap_s=1.2):
     norms = np.linalg.norm(x, axis=1, keepdims=True)
     x = x / np.maximum(norms, 1e-8)
     similarity = x @ x.T
-    step = float(np.median(np.diff(t)))
+    step = float(np.median(pos_diffs))
+    iu, ju = np.triu_indices(len(t), k=1)
+    pair_dt = t[ju] - t[iu]
+    valid = pair_dt > 0
+    if not np.any(valid):
+        return np.empty((0, 2))
+    bins = np.rint(pair_dt[valid] / step).astype(int)
+    sims = similarity[iu[valid], ju[valid]]
+    max_bin = int(bins.max())
+    counts = np.bincount(bins, minlength=max_bin + 1)
+    sums = np.bincount(bins, weights=sims, minlength=max_bin + 1)
     curve = []
-    for lag in range(1, len(t)):
-        if (len(t) - lag) * step < min_overlap_s:
-            break
-        curve.append((lag * step, float(np.mean(np.diag(similarity, lag)))))
+    for b in range(1, max_bin + 1):
+        if counts[b] * step >= min_overlap_s - 1e-9:
+            curve.append((b * step, float(sums[b] / counts[b])))
     return np.asarray(curve) if curve else np.empty((0, 2))
 
 
@@ -145,7 +181,14 @@ def estimate_period(curve, shortest_s=1.0, full_turn_minimum=FULL_TURN_MINIMUM, 
         return None
     best = max(peaks, key=lambda i: smooth[i])
     half = int(np.argmin(np.abs(lags - lags[best] / 2.0)))
-    if allow_half_turn and smooth[best] < full_turn_minimum and smooth[-1] >= 2.0 * smooth[best]:
+    if (
+        allow_half_turn
+        and smooth[best] < full_turn_minimum
+        and smooth[best] >= 0.15
+        and smooth[-1] >= 0.25
+        and smooth[-1] >= 2.0 * smooth[best]
+        and 2.0 * lags[best] > lags[-1] * 0.85
+    ):
         return {
             'period_s': float(2.0 * lags[best]),
             'rate_hz': float(0.5 / lags[best]),
@@ -282,13 +325,37 @@ def run(*, public_run, aggregate, effects, video, output, settings=None):
     started = time.perf_counter()
     protocol = json.loads((public_run / 'protocol.json').read_text())
     agg = json.loads(Path(aggregate).read_text())
-    eff_by_id = {e['event_id']: e for e in json.loads(Path(effects).read_text())['events']}
+    eff_doc = json.loads(Path(effects).read_text())
+    source_hash = protocol.get('source_sha256')
+    agg_source = (agg.get('context') or {}).get('source_sha256') or agg.get('source_sha256')
+    eff_source = eff_doc.get('source_sha256')
+    if source_hash:
+        if agg_source and agg_source != source_hash:
+            raise ValueError('Aggregate source_sha256 does not match protocol')
+        if eff_source and eff_source != source_hash:
+            raise ValueError('Effects source_sha256 does not match protocol')
+        if video and Path(video).exists() and digest(video) != source_hash:
+            raise ValueError('Video source_sha256 does not match protocol')
+    eff_events = eff_doc.get('events', [])
+    eff_by_id = {e['event_id']: e for e in eff_events}
     fps = float(protocol.get('source_fps') or 30.0)
     sample_step = int(protocol.get('sample_step_frames') or 3)
     max_gap_frames = max(6, 2 * sample_step)
 
-    # Identify the exact departure and receiving (panel, tracker_id) pairs needed.
-    needed = set()
+    # Collect collision-swap repairs in exact event-chronological order matching throw_effect.run()
+    # so receiving delivered_tracker_id lookups follow the logical stone across swaps.
+    swap_events = []
+    for ev_idx, ev in enumerate(eff_events):
+        panel = ev.get('panel')
+        for sw_idx, sw in enumerate(ev.get('collision_swaps_repaired') or []):
+            tids = sw.get('tracker_ids') or []
+            if panel and len(tids) == 2 and sw.get('swap_time_s') is not None:
+                swap_events.append((ev_idx, sw_idx, float(sw['swap_time_s']), panel, tids[0], tids[1]))
+    swap_times = sorted({sw[2] for sw in swap_events})
+
+    # Identify the exact departure (raw) and receiving (logical when from effects, raw when fallback) pairs needed.
+    raw_needed = set()
+    logical_needed = set()
     specs = []
     for event in agg['events']:
         eid = event['candidate_id']
@@ -310,32 +377,57 @@ def run(*, public_run, aggregate, effects, video, output, settings=None):
             else:
                 dep_cross = max(s0, s1 - 5.0)
             dep_info = (panel, s['tracker_id'], s0, s1, dep_cross)
-            needed.add((panel, s['tracker_id']))
+            raw_needed.add((panel, s['tracker_id']))
         rec_info = None
         if eff.get('status') == 'review_proposal' and eff.get('settle_interval_s'):
             panel, tid = eff['panel'], eff['delivered_tracker_id']
-            rec_info = (panel, tid, eff['arrival_time_s'], max(eff['arrival_time_s'], eff['settle_interval_s'][0] - 0.5))
-            needed.add((panel, tid))
+            rec_info = (panel, tid, eff['arrival_time_s'], max(eff['arrival_time_s'], eff['settle_interval_s'][0] - 0.5), True)
+            logical_needed.add((panel, tid))
         elif len(rec_segs) == 1:
             s = rec_segs[0]
             panel = s.get('rink_panel') or {'left_split': 'left', 'right_split': 'right'}[s['camera']]
             pts = s['pixel_points']
-            rec_info = (panel, s['tracker_id'], pts[0]['time_s'], pts[-1]['time_s'])
-            needed.add((panel, s['tracker_id']))
+            rec_info = (panel, s['tracker_id'], pts[0]['time_s'], pts[-1]['time_s'], False)
+            raw_needed.add((panel, s['tracker_id']))
         specs.append((eid, event, eff, dep_info, rec_info))
 
     # Single streaming pass over match-observations.jsonl to gather all needed boxes.
-    track_rows = {key: [] for key in needed}
-    if needed:
+    raw_track_rows = {key: [] for key in raw_needed}
+    logical_track_rows = {key: [] for key in logical_needed}
+    if raw_needed or logical_needed:
+        swap_time_pos = 0
+        raw_to_logical = {}
         with (public_run / 'match-observations.jsonl').open() as stream:
             for line in stream:
                 row = json.loads(line)
                 fi = row['frame_index']
+                t = row['time_s']
+                if swap_time_pos < len(swap_times) and swap_times[swap_time_pos] <= t + 1e-6:
+                    while swap_time_pos < len(swap_times) and swap_times[swap_time_pos] <= t + 1e-6:
+                        swap_time_pos += 1
+                    l2r_all = {}
+                    for _, _, swap_t, spanel, a, b in swap_events:
+                        if swap_t <= t + 1e-6:
+                            l2r = l2r_all.setdefault(spanel, {})
+                            ra, rb = l2r.get(a, a), l2r.get(b, b)
+                            l2r[a], l2r[b] = rb, ra
+                    raw_to_logical = {
+                        spanel: {raw_id: log_id for log_id, raw_id in l2r.items()}
+                        for spanel, l2r in l2r_all.items()
+                    }
                 for panel, board in row['boards'].items():
+                    r2l = raw_to_logical.get(panel, {})
                     for stone in board['stones']:
-                        key = (panel, stone.get('tracker_id'))
-                        if key in track_rows and stone['body_point_support']['status'] == 'full_body_box':
-                            track_rows[key].append((fi, *stone['bbox_xyxy']))
+                        if stone['body_point_support']['status'] != 'full_body_box':
+                            continue
+                        raw_tid = stone.get('tracker_id')
+                        raw_key = (panel, raw_tid)
+                        if raw_key in raw_track_rows:
+                            raw_track_rows[raw_key].append((fi, *stone['bbox_xyxy']))
+                        log_tid = r2l.get(raw_tid, raw_tid)
+                        log_key = (panel, log_tid)
+                        if log_key in logical_track_rows:
+                            logical_track_rows[log_key].append((fi, *stone['bbox_xyxy']))
 
     spin_dir = output.parent / 'spin'
     cap = cv2.VideoCapture(str(video))
@@ -358,16 +450,17 @@ def run(*, public_run, aggregate, effects, video, output, settings=None):
                 win_start = max(s0, dep_cross - 0.5)
                 win_end = min(s1, dep_cross + 10.0)
                 entry['sending'] = analyse_view(
-                    cap, fps, track_rows.get((panel, tid), []), win_start, win_end, max_gap_frames,
+                    cap, fps, raw_track_rows.get((panel, tid), []), win_start, win_end, max_gap_frames,
                     allow_half_turn=True, filmstrip_path=spin_dir / f'{eid}-sending.png', settings=settings,
                 )
                 entry['sending']['panel'] = panel
                 entry['sending']['tracker_id'] = tid
             if rec_info is not None:
-                panel, tid, r0, r1 = rec_info
-                rec_strip = (spin_dir / f'{eid}-receiving.png') if dep_info is None else None
+                panel, tid, r0, r1, use_logical = rec_info
+                rec_rows = (logical_track_rows if use_logical else raw_track_rows).get((panel, tid), [])
+                rec_strip = (spin_dir / f'{eid}-receiving.png') if entry['sending'].get('period_s') is None else None
                 entry['receiving'] = analyse_view(
-                    cap, fps, track_rows.get((panel, tid), []), r0, r1, max_gap_frames,
+                    cap, fps, rec_rows, r0, r1, max_gap_frames,
                     allow_half_turn=False, filmstrip_path=rec_strip, settings=settings,
                 )
                 entry['receiving']['panel'] = panel

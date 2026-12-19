@@ -117,8 +117,20 @@ def main():
     if work.exists() or work == ROOT or ROOT in work.parents:
         parser.error("--workdir must be a new directory outside this project")
     missing = [relative for relative in OUTPUTS if not (ROOT / relative).is_file()]
-    if missing:
-        parser.error("Recorded baseline outputs are required for comparison: " + ", ".join(missing))
+    archived_scripts = [
+        "prototype/scripts/calibrate_rectification.py",
+        "prototype/sources/canada-korea-2024-360p.mp4",
+    ]
+    missing_scripts = [p for p in archived_scripts if not (ROOT / p).is_file()]
+    if missing or missing_scripts:
+        sample = (missing_scripts + missing)[:6]
+        sys.stderr.write(
+            "scripts/reproduce.py is an archived pre-consolidation reproduction runner "
+            "that requires historical baseline outputs, scripts, and media from git history "
+            f"(through commit 1e6c5e8). Missing {len(missing) + len(missing_scripts)} item(s), "
+            "including: " + ", ".join(sample) + "\n"
+        )
+        return 2
     report_dir.mkdir(parents=True, exist_ok=True)
     report = {
         "python": sys.version,
@@ -144,12 +156,15 @@ def main():
         work,
         ignore=shutil.ignore_patterns(
             ".git",
-            ".venv",
+            ".venv*",
             "__pycache__",
             ".ruff_cache",
             "validation",
             "dist",
             "uploads",
+            "workbench-data",
+            "models",
+            "demo-freeze-*.tar",
         ),
     )
     baseline = {}

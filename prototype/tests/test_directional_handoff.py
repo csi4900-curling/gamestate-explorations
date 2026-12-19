@@ -104,3 +104,150 @@ def test_colour_ties_require_known_opposite_rivals_and_no_shared_crossings():
         assert hypothesis.get('selected_counterpart_id') == expected
         assert hypothesis['status'] == ('ambiguous' if expected is None else 'provisional_unique_colour_match')
         assert hypothesis['candidates'] == candidates
+
+
+def test_metric_crossings_rejects_same_sign_hog_coordinates():
+    import pytest
+
+    for bad in ({'left': 6.401, 'right': 6.401}, {'left': -6.401, 'right': -6.401}):
+        with pytest.raises(ValueError, match='opposite signs'):
+            metric_crossings([], hog_y_by_panel=bad)
+
+
+def test_hypotheses_primary_by_track_handles_reused_ids_and_compares_candidate_time():
+    # Primary event L1 uses (left, 10) at t=100; L2 reuses (left, 10) at t=1000.
+    # M1 at t=115 must NOT link to L1's own crossing at t=100.4 (within 15s of L1).
+    # M2 at t=615 MUST still be allowed to link to a non-primary crossing of (left, 10) at t=600.
+    events = [
+        {'id': 'L1', 'crossing_time_s': 100.0, 'track_id': 10},
+        {'id': 'M1', 'crossing_time_s': 115.0, 'track_id': 20},
+        {'id': 'M2', 'crossing_time_s': 615.0, 'track_id': 30},
+        {'id': 'L2', 'crossing_time_s': 1000.0, 'track_id': 10},
+    ]
+    roles = {
+        'L1': {'role': 'departure', 'panel': 'left'},
+        'M1': {'role': 'receiving', 'panel': 'right'},
+        'M2': {'role': 'receiving', 'panel': 'right'},
+        'L2': {'role': 'departure', 'panel': 'left'},
+    }
+    crossings = [
+        {'id': 'c1', 'panel': 'left', 'track_id': 10, 'role': 'departure', 'crossing_time_s': 100.4},
+        {'id': 'c2', 'panel': 'left', 'track_id': 10, 'role': 'departure', 'crossing_time_s': 600.0},
+    ]
+    h = hypotheses(events, roles, crossings, [0.0, 1200.0])
+    assert h['M1']['status'] == 'unresolved' and h['M1']['candidates'] == []
+    assert h['M2']['status'] == 'provisional_unique_temporal_hog_crossing'
+    assert [c['id'] for c in h['M2']['candidates']] == ['c2']
+
+
+def test_short_receiving_approach_signed_y_short_of_hog_used_tracks_and_conflicts():
+    from prototype.directional_handoff import resolve_short_receiving_approaches
+
+    def make_rows(spec):
+        by_t = {}
+        for tid, pts in spec:
+            for t, y in pts:
+                by_t.setdefault(t, []).append({
+                    'tracker_id': tid, 'height_adjusted_local_m': [0.1, y],
+                    'pixel': [1400.0, 600.0], 'confidence': 0.9,
+                })
+        return [{'time_s': t, 'boards': {'left': {'stones': []}, 'right': {'stones': stones}}}
+                for t, stones in sorted(by_t.items())]
+
+    hog = {'left': -6.401, 'right': 6.401}
+
+    # 1. Stone behind tee (negative y on positive-hog panel) must NOT look like a far-ice approach.
+    behind_tee = [(12.0 + i, -16.0 + 1.8 * i) for i in range(6)]  # -16..-7
+    # 2. Stone that crossed past hog into house (y=16 -> 3.0) must NOT match short-of-hog approach.
+    crossed_hog = [(12.0 + i, 16.0 - 2.6 * i) for i in range(6)]  # 16..3.0
+    events = [{'id': 'L1', 'crossing_time_s': 10.0, 'track_id': 1}]
+    handoffs = {'L1': {'status': 'unresolved', 'role_evidence': {'role': 'departure', 'panel': 'left'},
+                       'interval_s': [10.0, 40.0], 'candidates': []}}
+    assert resolve_short_receiving_approaches(
+        events, handoffs, make_rows([(50, behind_tee), (51, crossed_hog)]), hog_y_by_panel=hog
+    ) == []
+    assert handoffs['L1']['status'] == 'unresolved'
+
+    # 3. Already-used track on receiving panel is skipped.
+    valid_short = [(12.0 + i, 16.0 - 1.8 * i) for i in range(6)]  # 16.0 .. 7.0 (short of 6.401)
+    events_used = [
+        {'id': 'L1', 'crossing_time_s': 10.0, 'track_id': 1},
+        {'id': 'R1', 'crossing_time_s': 5.0, 'track_id': 42},
+    ]
+    handoffs_used = {
+        'L1': {'status': 'unresolved', 'role_evidence': {'role': 'departure', 'panel': 'left'},
+               'interval_s': [10.0, 40.0], 'candidates': []},
+        'R1': {'status': 'unresolved', 'role_evidence': {'role': 'receiving', 'panel': 'right'},
+               'interval_s': [0.0, 5.0], 'candidates': []},
+    }
+    assert resolve_short_receiving_approaches(
+        events_used, handoffs_used, make_rows([(42, valid_short)]), hog_y_by_panel=hog
+    ) == []
+
+    # 4. Multi-event conflict marks both ambiguous and emits no duplicate approach IDs.
+    events_conflict = [
+        {'id': 'L1', 'crossing_time_s': 10.0, 'track_id': 1},
+        {'id': 'L2', 'crossing_time_s': 11.0, 'track_id': 2},
+    ]
+    handoffs_conflict = {
+        'L1': {'status': 'unresolved', 'role_evidence': {'role': 'departure', 'panel': 'left'},
+               'interval_s': [10.0, 40.0], 'candidates': []},
+        'L2': {'status': 'unresolved', 'role_evidence': {'role': 'departure', 'panel': 'left'},
+               'interval_s': [11.0, 41.0], 'candidates': []},
+    }
+    added = resolve_short_receiving_approaches(
+        events_conflict, handoffs_conflict, make_rows([(42, valid_short)]), hog_y_by_panel=hog
+    )
+    assert [c['id'] for c in added] == ['approach:right:42']  # Deduplicated!
+    assert handoffs_conflict['L1']['status'] == 'ambiguous'
+    assert handoffs_conflict['L2']['status'] == 'ambiguous'
+    assert handoffs_conflict['L1']['shared_counterpart_candidates'] == {'approach:right:42': ['L1', 'L2']}
+
+
+def test_post_hog_departures_keeps_unknown_colour_rival_and_detects_shared_conflict():
+    from prototype.directional_handoff import resolve_post_hog_departures
+
+    def make_rows(spec):
+        by_t = {}
+        for tid, pts in spec:
+            for t, y in pts:
+                by_t.setdefault(t, []).append({
+                    'tracker_id': tid, 'height_adjusted_local_m': [0.1, y],
+                    'pixel': [200.0, 300.0], 'confidence': 0.9,
+                })
+        return [{'time_s': t, 'boards': {'left': {'stones': stones}, 'right': {'stones': []}}}
+                for t, stones in sorted(by_t.items())]
+
+    hog = {'left': -6.401, 'right': 6.401}
+    p1 = [(808.0 + i, -7.8 - i * 4.0) for i in range(5)]
+    p2 = [(809.0 + i, -8.0 - i * 4.0) for i in range(5)]
+
+    # 1. Rival with unknown (None) colour must NOT be silently discarded.
+    events = [{'id': 'M1', 'crossing_time_s': 819.0, 'track_id': 200}]
+    handoffs = {'M1': {'status': 'unresolved', 'role_evidence': {'role': 'receiving', 'panel': 'right'},
+                       'interval_s': [780.0, 819.0], 'candidates': []}}
+    assert resolve_post_hog_departures(
+        events, handoffs, make_rows([(1421, p1), (1422, p2)]),
+        hog_y_by_panel=hog,
+        track_colours={'right': {'200': 'red'}, 'left': {'1421': 'red', '1422': None}},
+    ) == []
+    assert handoffs['M1']['status'] == 'unresolved'
+
+    # 2. Shared post-hog departure across two unresolved receiving events marks both ambiguous.
+    events_two = [
+        {'id': 'M1', 'crossing_time_s': 819.0, 'track_id': 200},
+        {'id': 'M2', 'crossing_time_s': 820.0, 'track_id': 201},
+    ]
+    handoffs_two = {
+        'M1': {'status': 'unresolved', 'role_evidence': {'role': 'receiving', 'panel': 'right'},
+               'interval_s': [780.0, 819.0], 'candidates': []},
+        'M2': {'status': 'unresolved', 'role_evidence': {'role': 'receiving', 'panel': 'right'},
+               'interval_s': [781.0, 820.0], 'candidates': []},
+    }
+    added = resolve_post_hog_departures(
+        events_two, handoffs_two, make_rows([(1421, p1)]), hog_y_by_panel=hog
+    )
+    assert [c['id'] for c in added] == ['post_hog_dep:left:1421']
+    assert handoffs_two['M1']['status'] == 'ambiguous'
+    assert handoffs_two['M2']['status'] == 'ambiguous'
+    assert handoffs_two['M1']['shared_counterpart_candidates'] == {'post_hog_dep:left:1421': ['M1', 'M2']}

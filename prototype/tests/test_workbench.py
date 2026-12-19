@@ -453,3 +453,342 @@ def test_fragmented_recording_gets_a_reused_faststart_playback_copy(app):
     assert copy_path != fragmented and copy_path.is_file()
     assert fragmented_mp4(copy_path) is False
     assert app.playback_path(record) == copy_path
+    # Two different video IDs with the same source_sha256 reuse the same faststart copy.
+    sha = digest(fragmented)
+    assert copy_path.name == sha + "-faststart.mp4"
+    other = {"id": "c" * 12, "path": str(fragmented), "source_sha256": sha}
+    assert app.playback_path(other) == copy_path
+
+
+def _start_server(app):
+    class Quiet(Handler):
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Quiet, app=app))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def request(method, path, body=None, headers=None):
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
+        connection.request(method, path, body=body, headers=headers or {})
+        response = connection.getresponse()
+        result = (response.status, response.read(), dict(response.getheaders()))
+        connection.close()
+        return result
+
+    return server, thread, request
+
+
+def test_upload_cleanup_on_failure_and_extension_sanitization(app):
+    from prototype.workbench import _sanitize_upload_name
+
+    for bad in ["evil.html", "evil.HTM", "xss.svg", "script.js", "nested.html.js"]:
+        sanitized = _sanitize_upload_name(bad)
+        assert not sanitized.lower().endswith((".html", ".htm", ".svg", ".js"))
+        assert sanitized.endswith(".bin")
+    assert _sanitize_upload_name("match.mp4") == "match.mp4"
+
+    server, thread, request = _start_server(app)
+    try:
+        # Invalid video bytes uploaded as .html are rejected AND unlinked cleanly.
+        status, body, _ = request(
+            "POST",
+            "/api/upload?name=evil.html",
+            b"<html><script>alert(1)</script></html>",
+            {"Content-Type": "application/octet-stream"},
+        )
+        assert status == 400
+        assert list((app.data / "uploads").iterdir()) == []
+
+        # Valid video uploaded with .html extension is saved with neutralized extension.
+        video_bytes = (app.root / "video.mp4").read_bytes()
+        status, body, _ = request(
+            "POST",
+            "/api/upload?name=clip.html",
+            video_bytes,
+            {"Content-Type": "application/octet-stream"},
+        )
+        assert status == 201
+        registered = json.loads(body)
+        assert not registered["path"].lower().endswith((".html", ".htm", ".svg", ".js"))
+        assert registered["path"].endswith(".bin")
+        assert Path(registered["path"]).is_file()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_static_restrictions_external_data_and_csrf_origin_protection(tmp_path):
+    repo = tmp_path / "repo"
+    external_data = tmp_path / "external-data"
+    config = repo / "prototype/config"
+    config.mkdir(parents=True)
+    actual = Path(__file__).resolve().parents[1] / "config"
+    for name in [
+        "line-events-5hz.json",
+        "bytetrack-5hz.yaml",
+        "learned-directional-two-view-explicit-calibration.json",
+        "stone-colour.example.json",
+        "workbench.json",
+    ]:
+        (config / name).write_bytes((actual / name).read_bytes())
+    (repo / "prototype/calibration_ui.js").write_text("window.ok = true;\n")
+    for hidden in [".git/HEAD", ".aws/credentials", ".codex/auth.json", ".venv/pyvenv.cfg", ".reasonix/state"]:
+        p = repo / hidden
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("secret\n")
+    video = repo / "video.mp4"
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), 30, (64, 64))
+    assert writer.isOpened()
+    for i in range(15):
+        writer.write(np.full((64, 64, 3), i * 5, dtype=np.uint8))
+    writer.release()
+
+    ext_app = Workbench(root=repo, data=external_data)
+    ext_app.profile["calibration_required"] = False
+    viewer_file = external_data / "jobs/012345abcdef/result/index.html"
+    viewer_file.parent.mkdir(parents=True)
+    viewer_file.write_text("<html>External data viewer</html>")
+    upload_html = external_data / "uploads/injected.html"
+    upload_html.write_text("<script>alert(1)</script>")
+
+    assert ext_app.file_url(viewer_file).startswith("/data-files/")
+    assert ext_app.file_url(repo / "prototype/calibration_ui.js").startswith("/files/")
+    with pytest.raises(ValueError, match="outside allowed"):
+        ext_app.file_url(tmp_path / "other.txt")
+
+    server, thread, request = _start_server(ext_app)
+    try:
+        # External --data viewer served via /data-files/
+        status, data, _ = request("GET", ext_app.file_url(viewer_file))
+        assert status == 200 and b"External data viewer" in data
+
+        # Directory listings blocked with 403
+        assert request("GET", "/files/")[0] == 403
+        assert request("GET", "/files/prototype/")[0] == 403
+        assert request("GET", "/data-files/")[0] == 403
+
+        # Dotfiles and hidden directories blocked with 403
+        for hidden in [
+            "/files/.git/HEAD",
+            "/files/.aws/credentials",
+            "/files/.codex/auth.json",
+            "/files/.venv/pyvenv.cfg",
+            "/files/.reasonix/state",
+        ]:
+            assert request("GET", hidden)[0] == 403, hidden
+
+        # Uploads blocked from static serving
+        assert request("GET", "/data-files/uploads/injected.html")[0] == 403
+
+        # Traversal outside root returns 404
+        assert request("GET", "/files/../../etc/passwd")[0] == 404
+
+        # Localhost CSRF protection on POST
+        payload = json.dumps({"path": str(video)})
+        # No Origin header (curl/urllib/tests) -> allowed
+        assert request("POST", "/api/videos", payload, {"Content-Type": "application/json"})[0] == 201
+        # Matching localhost Origin -> allowed
+        assert (
+            request(
+                "POST",
+                "/api/videos",
+                payload,
+                {
+                    "Content-Type": "application/json",
+                    "Host": f"127.0.0.1:{server.server_port}",
+                    "Origin": f"http://127.0.0.1:{server.server_port}",
+                },
+            )[0]
+            == 201
+        )
+        assert (
+            request(
+                "POST",
+                "/api/videos",
+                payload,
+                {
+                    "Content-Type": "application/json",
+                    "Host": f"localhost:{server.server_port}",
+                    "Origin": f"http://localhost:{server.server_port}",
+                },
+            )[0]
+            == 201
+        )
+        # Cross-origin / wrong port / null Origin -> 403
+        for bad_origin in [
+            "https://evil.example",
+            "http://127.0.0.1:9999",
+            "http://127.0.0.1.evil.example:" + str(server.server_port),
+            "null",
+        ]:
+            status, _, _ = request(
+                "POST",
+                "/api/videos",
+                payload,
+                {
+                    "Content-Type": "application/json",
+                    "Host": f"127.0.0.1:{server.server_port}",
+                    "Origin": bad_origin,
+                },
+            )
+            assert status == 403, bad_origin
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+        ext_app.pool.shutdown(wait=True)
+
+
+def test_video_dedup_single_playback_call_and_any_extension_ranges(app, monkeypatch):
+    avi_path = app.root / "clip.avi"
+    writer = cv2.VideoWriter(str(avi_path), cv2.VideoWriter_fourcc(*"MJPG"), 15, (64, 64))
+    assert writer.isOpened()
+    for i in range(15):
+        writer.write(np.full((64, 64, 3), i * 8, dtype=np.uint8))
+    writer.release()
+
+    first = app.register_video(avi_path)
+    second = app.register_video(str(avi_path))
+    assert second["id"] == first["id"]
+    assert len(list((app.data / "videos").glob("*.json"))) == 1
+
+    calls = []
+    real_playback = app.playback_path
+
+    def counted_playback(video):
+        calls.append(video["id"])
+        return real_playback(video)
+
+    monkeypatch.setattr(app, "playback_path", counted_playback)
+    server, thread, request = _start_server(app)
+    try:
+        status, data, _ = request(
+            "GET", "/media/" + first["id"], headers={"Range": "bytes=4-15"}
+        )
+        assert status == 206
+        assert data == avi_path.read_bytes()[4:16]
+        assert len(calls) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_prepare_snapshotted_tracker_config_frozen_panel_and_rebuild_calibration_path(app, monkeypatch):
+    (app.root / "prototype/frozen_panel.py").write_text("SAMPLE_FPS = 1\n")
+    asset = app.register_video(app.root / "video.mp4")
+    previous = app.prepare({"video_id": asset["id"], "start_s": 0, "end_s": 0.2})
+    prev_dir = app.data / "jobs" / previous
+    prev_line = json.loads((prev_dir / "line.json").read_text())
+    assert Path(prev_line["tracker_config"]).is_relative_to(prev_dir / "code")
+    assert (prev_dir / "code/prototype/frozen_panel.py").is_file()
+
+    # Simulate a calibration bundle attached to the previous job.
+    prev_cal = prev_dir / "camera-calibration.json"
+    write(prev_cal, {"schema_version": "explicit_source_calibration_v1"})
+    prev_match = json.loads((prev_dir / "match.json").read_text())
+    prev_match["source_calibration_bundle"] = str(prev_cal.resolve())
+    write(prev_dir / "match.json", prev_match)
+
+    observations = prev_dir / "observations"
+    observations.mkdir()
+    events = {
+        "status": "development_complete_event_stage",
+        "source_fps": 30,
+        "source_interval_s": [0, 0.2],
+        "sample_step_frames": 3,
+        "sampled_frames": 2,
+        "source_sha256": asset["source_sha256"],
+    }
+    write(observations / "events.json", events)
+    rows = "".join(
+        json.dumps({"frame_index": frame, "time_s": frame / 30}) + "\n" for frame in [0, 3]
+    )
+    for name in ["observations.jsonl", "match-observations.jsonl", "score-observations.jsonl"]:
+        (observations / name).write_text(rows)
+    app.update(previous, state="done", message="Done")
+    monkeypatch.setattr(app, "schedule", lambda identifier: None)
+
+    rebuilt = app.rebuild_outputs(previous)
+    new_dir = app.data / "jobs" / rebuilt["id"]
+    new_match = json.loads((new_dir / "match.json").read_text())
+    assert new_match["source_calibration_bundle"] == str((new_dir / "camera-calibration.json").resolve())
+    assert (new_dir / "camera-calibration.json").is_file()
+
+
+def test_execute_prepends_ld_library_path_and_cancel_terminates_process_group(app, monkeypatch):
+    import subprocess
+    import sys
+
+    asset = app.register_video(app.root / "video.mp4")
+    # Create dummy inference python and checkpoint so execute() reaches Popen.
+    fake_py = app.root / "fake_python"
+    fake_py.write_text("#!/bin/sh\nexit 0\n")
+    fake_ckpt = app.root / "fake.pt"
+    fake_ckpt.write_bytes(b"pt")
+    app.profile.update(
+        inference_python="fake_python",
+        detector_checkpoint="fake.pt",
+        detector_backend="pytorch",
+        runtime_environment={"LD_LIBRARY_PATH": "/opt/opencl/lib"},
+    )
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/nix/store/fake-gcc/lib")
+    identifier = app.prepare({"video_id": asset["id"], "start_s": 0, "end_s": 0.2})
+
+    captured = {}
+
+    class DummyProc:
+        pid = 999999
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 1
+
+    def fake_popen(cmd, *, cwd, env, stdout, stderr, start_new_session=False):
+        captured["LD_LIBRARY_PATH"] = env.get("LD_LIBRARY_PATH")
+        captured["start_new_session"] = start_new_session
+        return DummyProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    app.execute(identifier)
+    monkeypatch.undo()
+    assert captured["LD_LIBRARY_PATH"] == "/opt/opencl/lib:/nix/store/fake-gcc/lib"
+    assert captured["start_new_session"] is True
+
+    # Verify cancel() and terminate_active_processes() kill a real process group.
+    proc_job = app.prepare({"video_id": asset["id"], "start_s": 0, "end_s": 0.2})
+    app.update(proc_job, state="running")
+    sleeper = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    with app.lock:
+        app.processes[proc_job] = sleeper
+    try:
+        app.cancel(proc_job)
+        assert sleeper.poll() is not None
+    finally:
+        if sleeper.poll() is None:
+            sleeper.kill()
+            sleeper.wait()
+
+
+def test_workbench_and_source_label_tool_html_regressions():
+    repo_root = Path(__file__).resolve().parents[1]
+    wb_html = (repo_root / "workbench.html").read_text()
+    poll_tail = wb_html[wb_html.index("setInterval(async()=>{"):]
+    assert "selectedEvent=eventRows[0].event_id" in poll_tail
+    assert "tab=current.throw_url?'throw'" in poll_tail
+    assert "prefetchHistory(id)" in poll_tail
+    assert "syncAllViewers()" in poll_tail
+
+    label_html = (repo_root / "source_label_tool.html").read_text()
+    assert "if(selected===r)selected=null" in label_html
+    assert "if(!hasMatchingSaved||restored)save()" in label_html
+    assert "try{saved=JSON.parse(stored)}catch" in label_html
+    assert "try{loaded=JSON.parse(await f.text())}catch" in label_html

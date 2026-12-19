@@ -2,7 +2,7 @@
 
 The app-workbench is the public entry point for new analyses. This guide describes
 the active application path in `prototype/workbench.py` and
-`prototype/product_pipeline.py` (39 active modules, single `.venv-detector`
+`prototype/product_pipeline.py` (40 active modules, single `.venv-detector`
 runtime). It describes implementation, not independently validated trajectory
 performance.
 
@@ -31,6 +31,7 @@ To use an alternative configured profile or isolated job store:
 ```
 
 Only one server may own a job store. The default store is `workbench-data/`.
+External `--data` directories outside the project root are supported and served via `/data-files/`.
 For supervised Linux operation with this checkout at `~/curling-project`:
 
 ```sh
@@ -74,7 +75,7 @@ persist separately from predictions and can be downloaded as JSON.
 
 `Workbench.prepare()` saves source identity, interval, operator settings,
 calibration bundle, and job specification, and snapshots the active `prototype/`
-files (44 files) with SHA-256 hashes into `job/code/`. `Workbench.execute()`
+files (45 files) with SHA-256 hashes into `job/code/`. `Workbench.execute()`
 runs five stages in order:
 
 | Stage | Invoked implementation | Purpose |
@@ -97,7 +98,7 @@ Each local `workbench-data/jobs/<job-id>/` includes `spec.json`, `job.json`,
   a seek target, but Firefox reads forward from its current position through the whole
   file, so jumping in a multi-gigabyte recording never appears to finish. The first
   `/media/<video-id>` request therefore creates
-  `workbench-data/playback/<video-id>-faststart.mp4`, a stream copy with the index at the
+  `workbench-data/playback/<source-sha256>-faststart.mp4`, a stream copy with the index at the
   front (no re-encode, identical frames and timestamps), and serves that to the viewers.
   It is created once per recording (about 20 s for a 2.4 GB file) and costs roughly the
   size of the recording in disk space; delete the file to have it rebuilt on the next
@@ -123,5 +124,5 @@ Run the complete test suite (zero extra dependency paths required):
 PYTHONPATH="$PWD" feasibility/scripts/python.sh -m pytest -q prototype/tests
 ```
 
-See [CURRENT_PIPELINE.md](CURRENT_PIPELINE.md) for the complete 39-module code
+See [CURRENT_PIPELINE.md](CURRENT_PIPELINE.md) for the complete 40-module code
 map.

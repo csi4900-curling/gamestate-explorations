@@ -45,6 +45,13 @@ class StoneColourModel:
             if not pretrained:
                 raise ValueError('Unknown upstream pretrained configuration')
             weights = open_clip.download_pretrained(pretrained, cache_dir=config['cache_dir'])
+            weights_sha256 = digest(weights)
+            expected_sha256 = config.get('expected_weights_sha256')
+            if expected_sha256 is not None:
+                if not isinstance(expected_sha256, str) or weights_sha256 != expected_sha256:
+                    raise ValueError(
+                        f'OpenCLIP weights SHA256 mismatch: expected {expected_sha256!r}, got {weights_sha256!r}'
+                    )
             self.model, _, self.transform = open_clip.create_model_and_transforms(
                 config['model'], pretrained=config['pretrained'], device='cpu', cache_dir=config['cache_dir'])
             self.model.eval()
@@ -55,12 +62,14 @@ class StoneColourModel:
         self.provenance = {'backend': 'upstream OpenCLIP image/text cosine similarity',
                            'model': config['model'], 'pretrained': config['pretrained'],
                            'prompts': config['prompts'], 'device': 'cpu', 'threads': self.threads,
-                           'config_sha256': digest(config_path), 'weights_sha256': digest(weights),
+                           'config_sha256': digest(config_path), 'weights_sha256': weights_sha256,
                            'code_sha256': digest(__file__), 'open_clip_version': open_clip.__version__,
                            'torch_version': str(torch.__version__),
                            'load_and_text_encoding_wall_s': time.perf_counter()-started,
                            'calibrated_confidence': False, 'physical_identity_verified': False,
                            'team_mapping_verified': False}
+        if expected_sha256 is not None:
+            self.provenance['expected_weights_sha256_verified'] = True
 
     def classify_crops(self, crops_bgr, *, batch_size=64):
         """Encode pre-extracted BGR stone crops in batches using the same OpenCLIP transform."""

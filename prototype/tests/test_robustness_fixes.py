@@ -553,11 +553,186 @@ def test_backfill_stationary_panel_geometry_recovers_skipped_and_brief_unverifie
     out = backfill_stationary_panel_geometry(rows, (1920, 1080), max_gap_s=15.0)
     skipped_stones = {s['tracker_id']: s for s in out[1]['boards']['left']['stones']}
     assert skipped_stones[7]['height_adjusted_local_m'] is not None
+    assert skipped_stones[7]['geometry_backfilled'] is True
     assert skipped_stones[7]['height_correction']['backfilled_from_nearest_registered_frame_s'] == 10.0
+    assert skipped_stones[7]['height_correction']['geometry_backfilled'] is True
     assert skipped_stones[8]['height_adjusted_local_m'] is None
-    unverified_stone = out[2]['boards']['left']['stones'][0]
-    assert unverified_stone['height_adjusted_local_m'] is not None
+    # Failed SIFT alignment (alignment_unverified) must NEVER be backfilled!
+    unverified_board = out[2]['boards']['left']
+    assert unverified_board['homography_normalized_pixels_to_local_metres'] is None
+    assert unverified_board['stones'][0]['height_adjusted_local_m'] is None
     assert out[1]['boards']['left']['registration']['backfilled_from_time_s'] == 10.0
+    assert out[1]['boards']['left']['registration']['geometry_backfilled'] is True
+
+
+def test_backfill_checks_support_hull_uses_bundle_camera_model_and_configured_height():
+    import cv2
+    import numpy as np
+    from prototype.directional_event_aggregate import backfill_stationary_panel_geometry
+
+    world_pts = np.array([[-1.5, 0.0], [1.5, 0.0], [-1.5, -6.401], [1.5, -6.401]], np.float32)
+    image_pts = np.array([[100.0, 290.0], [220.0, 290.0], [120.0, 210.0], [200.0, 210.0]], np.float32)
+    H = cv2.getPerspectiveTransform(image_pts, world_pts)
+    H_list = H.tolist()
+    # Construct a sealed 3x4 projection matrix matching H on z=0 plane with a vertical column.
+    M = np.linalg.inv(H)
+    P = np.column_stack([M[:, 0], M[:, 1], np.array([0.0, -40.0, 0.0]), M[:, 2]])
+    # Support hull covering only normalized x in [0.15..0.35], y in [0.40..0.85]
+    cal_record = {
+        'H_normalized_source_to_local_m': H_list,
+        'projection_scope': 'convex_hull_only',
+        'image_hull_normalized': [[0.15, 0.40], [0.35, 0.40], [0.35, 0.85], [0.15, 0.85]],
+        'camera_model': {
+            'projection_xyz_up_to_normalized_source': P.tolist(),
+            'camera_centre_m': [0.0, 12.0, 5.0],
+            'orthogonality_residual': 0.0,
+            'assumptions': 'test sealed model',
+        },
+    }
+    px_inside = [160.0 * 3.0, 220.0 * 3.0]   # normalized (0.25, 0.61) -> inside hull
+    px_outside = [40.0 * 3.0, 60.0 * 3.0]    # normalized (0.06, 0.17) -> outside hull
+    rows = [
+        {
+            'time_s': 10.0,
+            'boards': {
+                'left': {
+                    'homography_normalized_pixels_to_local_metres': H_list,
+                    'registration': {'status': 'source_calibration_registered', 'calibration_id': 'cal-1'},
+                    'stones': [],
+                },
+                'right': {'homography_normalized_pixels_to_local_metres': None, 'registration': {'status': 'alignment_unverified'}, 'stones': []},
+            },
+        },
+        {
+            'time_s': 10.5,
+            'boards': {
+                'left': {
+                    'homography_normalized_pixels_to_local_metres': None,
+                    'registration': {'status': 'geometry_skipped_inactive_interval'},
+                    'stones': [
+                        {'tracker_id': 1, 'pixel': px_inside, 'body_point_support': {'status': 'full_body_box', 'centre_supported': True},
+                         'ice_plane_local_m': None, 'height_adjusted_local_m': None},
+                        {'tracker_id': 2, 'pixel': px_outside, 'body_point_support': {'status': 'full_body_box', 'centre_supported': True},
+                         'ice_plane_local_m': None, 'height_adjusted_local_m': None},
+                    ],
+                },
+                'right': {'homography_normalized_pixels_to_local_metres': None, 'registration': {'status': 'alignment_unverified'}, 'stones': []},
+            },
+        },
+    ]
+    out = backfill_stationary_panel_geometry(
+        rows, (1920, 1080), stone_height_m=0.075,
+        calibration_records={('cal-1', 'left'): cal_record},
+    )
+    stones = {s['tracker_id']: s for s in out[1]['boards']['left']['stones']}
+    assert stones[1]['height_adjusted_local_m'] is not None
+    assert stones[1]['height_correction']['height_m'] == 0.075
+    assert stones[1]['height_correction']['camera']['status'] == 'fitted_physical_camera'
+    assert stones[1]['geometry_backfilled'] is True
+    assert stones[2]['height_adjusted_local_m'] is None
+    assert stones[2]['height_correction']['status'] == 'outside_calibrated_region'
+
+
+def test_attach_event_colours_guards_unassociated_disagreement_ties_and_majority(tmp_path):
+    from prototype.product_pipeline import attach_event_colours
+
+    tc_path = tmp_path / 'track-colours.json'
+    tc_path.write_text(json.dumps({
+        'tracks': {
+            'left': {'1': 'yellow', '2': 'yellow', '3': None, '4': None},
+            'right': {'10': 'red', '20': 'red'},
+        },
+        'evidence': {
+            'left': {
+                '3': {'samples': [{'prediction': 'red'}, {'prediction': 'yellow'}]},  # exact tie -> abstain
+                '4': {'samples': [{'prediction': 'red'}, {'prediction': 'red'}, {'prediction': 'yellow'}]},  # majority -> non-unanimous
+            },
+            'right': {},
+        },
+    }))
+    agg = {'events': [
+        # Event 1: unassociated ambiguous receiving candidate (red) must NOT overwrite departure (yellow).
+        {
+            'candidate_id': 'E1',
+            'segments': [
+                {'segment_id': 'E1:primary', 'camera': 'left_split', 'role': 'departure', 'tracker_id': 1, 'associated': False, 'colour': None},
+                {'segment_id': 'E1:receiving:10', 'camera': 'right_split', 'role': 'receiving', 'tracker_id': 10, 'associated': False, 'colour': None},
+            ],
+        },
+        # Event 2: associated receiving (red) disagrees with departure (yellow) -> receiving populates its own colour, departure is NOT overwritten!
+        {
+            'candidate_id': 'E2',
+            'segments': [
+                {'segment_id': 'E2:primary', 'camera': 'left_split', 'role': 'departure', 'tracker_id': 2, 'associated': True, 'colour': None},
+                {'segment_id': 'E2:receiving:20', 'camera': 'right_split', 'role': 'receiving', 'tracker_id': 20, 'associated': True, 'colour': None},
+            ],
+        },
+        # Event 3: exact tie on sample_disagreement -> abstain (None).
+        {
+            'candidate_id': 'E3',
+            'segments': [
+                {'segment_id': 'E3:primary', 'camera': 'left_split', 'role': 'departure', 'tracker_id': 3, 'associated': False, 'colour': None},
+            ],
+        },
+        # Event 4: non-tied majority fallback -> explicit status and colour_unanimous=False.
+        {
+            'candidate_id': 'E4',
+            'segments': [
+                {'segment_id': 'E4:primary', 'camera': 'left_split', 'role': 'departure', 'tracker_id': 4, 'associated': False, 'colour': None},
+            ],
+        },
+    ]}
+    out = attach_event_colours(agg, track_colours_path=tc_path)
+    e1, e2, e3, e4 = out['events']
+    assert e1['colour'] == 'yellow'
+    assert e1['segments'][0]['colour'] == 'yellow'
+    assert e1['segments'][1]['colour'] is None  # unassociated candidate untouched
+    assert e2['colour'] == 'red'
+    assert e2['segments'][1]['colour'] == 'red'     # receiving populated
+    assert e2['segments'][0]['colour'] == 'yellow'  # departure NOT overwritten by disagreeing receiving!
+    assert e3.get('colour') is None
+    assert e4['colour'] == 'red'
+    assert e4['colour_status'] == 'track_colour_openclip_majority_disagreement'
+    assert e4['colour_unanimous'] is False
+
+
+def test_product_pipeline_finish_reads_promoted_counts_and_links_camera_fragments(tmp_path):
+    from prototype.product_pipeline import finish
+
+    video = tmp_path / 'video.bin'
+    video.write_bytes(b'video bytes')
+    out_dir = tmp_path / 'job'
+    (out_dir / 'observations').mkdir(parents=True)
+    (out_dir / 'result/boards').mkdir(parents=True)
+    (out_dir / 'result/throws').mkdir(parents=True)
+    (out_dir / 'spec.json').write_text(json.dumps({'output': str(out_dir)}))
+    (out_dir / 'observations/events.json').write_text(json.dumps({
+        'events': [{'id': 'L1'}, {'id': 'L2'}], 'sampled_frames': 10,
+    }))
+    (out_dir / 'observations/match-observation-summary.json').write_text(json.dumps({
+        'manual_calibration': False,
+    }))
+    (out_dir / 'result/boards/manifest.json').write_text(json.dumps({
+        'summary': {'review_proposals': 2}, 'timeline': {'times': [1.0, 2.0]},
+    }))
+    (out_dir / 'result/throws/effects.json').write_text(json.dumps({
+        'summary': {'with_board_change': 2, 'unresolved': 1},
+    }))
+    # 1 primary kept (1 flicker dropped) + 2 receiving promoted + 1 departure promoted = 4 total candidates
+    (out_dir / 'result/aggregate-rink.json').write_text(json.dumps({
+        'events': [{'candidate_id': x} for x in ('L1', 'M1', 'M2', 'D1')],
+        'summary': {'camera_consistency': {'paired_samples': 0}},
+        'camera_crossings': [],
+        'unresolved_camera_fragments': [{'candidate_id': 'F1', 'segments': [{'geometry_samples': []}]}],
+        'provenance': {
+            'promoted_calibrated_receiving_crossings': 2,
+            'promoted_calibrated_departure_crossings': 1,
+        },
+    }))
+    summary = finish({'output': str(out_dir), 'video': str(video), 'video_url': '/v.mp4'})
+    assert summary['promoted_calibrated_receiving_events'] == 2
+    assert summary['promoted_calibrated_departure_events'] == 1
+    assert 'camera-fragments/index.html' in (out_dir / 'result/index.html').read_text()
 
 
 def test_trim_far_field_overlap_removes_extrapolated_tail_while_keeping_handoff_overlap():

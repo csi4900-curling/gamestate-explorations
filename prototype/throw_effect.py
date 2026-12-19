@@ -80,7 +80,7 @@ def path(samples, start, end):
     return [[t, *(p or [None, None])] for t, p in samples if start <= t <= end]
 
 
-def colour_at(evidence, tracker_id, time_s, *, not_after=False):
+def colour_at(evidence, tracker_id, time_s, *, not_after=False, return_fallback=False):
     """Colour of the sample nearest in time; a track whose samples differ may have switched stones.
 
     With not_after, samples up to time_s are preferred: a stone already resting
@@ -89,10 +89,14 @@ def colour_at(evidence, tracker_id, time_s, *, not_after=False):
     """
     samples = [r for r in (evidence or {}).get(str(tracker_id), {}).get('samples', []) if r.get('prediction')]
     if not samples:
-        return None, None
+        return (None, None, False) if return_fallback else (None, None)
     earlier = [r for r in samples if r['time_s'] <= time_s] if not_after else []
+    used_fallback = bool(not_after and not earlier)
     nearest = min(earlier or samples, key=lambda r: abs(r['time_s']-time_s))
-    return nearest['prediction'], len({r['prediction'] for r in samples}) > 1
+    switched = len({r['prediction'] for r in samples}) > 1
+    if return_fallback:
+        return nearest['prediction'], switched, used_fallback
+    return nearest['prediction'], switched
 
 
 def in_play(position, hog_y_m, *, half_width_m, house_radius_m, stone_radius_m):
@@ -114,7 +118,10 @@ def quiet_interval(panel_tracks, delivered, start, end, region, settings, *, reg
     both halves of the window.
     """
     span, minimum = settings['quiet_window_s'], settings['minimum_window_samples']
-    last_delivered = max((t for t, p in panel_tracks[delivered] if p is not None and region(p)), default=None)
+    last_delivered = max(
+        (t for t, p in panel_tracks[delivered] if start <= t <= end and p is not None and region(p)),
+        default=None,
+    )
     t = start
     while t+span <= end:
         quiet = True
@@ -182,7 +189,9 @@ def throw_extents(aggregate, observations, *, house_radius_m, stone_radius_m, ho
         max_lead = settings['arrival_anchor_max_lead_s']
         arrival = samples[0][0]
         if crossing - arrival > max_lead:
-            arrival = next((t for t, _ in samples if t >= crossing - settings['before_guard_s']), arrival)
+            arrival = next((t for t, _ in samples if t >= crossing - settings['before_guard_s']), None)
+            if arrival is None:
+                return {'status': 'unresolved', 'reason': 'delivered_track_ends_before_event'}
         quiet = quiet_interval(tracks[panel], receiver['tracker_id'], arrival, search_end, region, settings,
                                registered_times=registered.get(panel))
         if quiet is None:
@@ -249,22 +258,22 @@ def repair_collision_swaps(panel_tracks, colours, delivered, window_start, windo
     seen = set()
     max_swaps = 16
 
-    def colour_before(tid, t_cutoff):
+    def colour_before(tid, t_cutoff, tol):
         if colours:
             samps = [r for r in colours.get(str(tid), {}).get('samples', [])
-                     if r.get('prediction') and r['time_s'] <= t_cutoff + 0.05]
+                     if r.get('prediction') and r['time_s'] <= t_cutoff + tol]
             if samps:
                 return max(samps, key=lambda r: r['time_s'])['prediction']
         if tid == delivered and delivered_colour_hint:
             return delivered_colour_hint
         return None
 
-    def colour_after(tid, t_cutoff):
+    def colour_after(tid, t_cutoff, tol):
         if not colours:
             return None
         samps = sorted(
             [r for r in colours.get(str(tid), {}).get('samples', [])
-             if r.get('prediction') and r['time_s'] >= t_cutoff - 0.05],
+             if r.get('prediction') and r['time_s'] >= t_cutoff - tol],
             key=lambda r: r['time_s'],
         )
         if not samps:
@@ -311,8 +320,10 @@ def repair_collision_swaps(panel_tracks, colours, delivered, window_start, windo
                     saving = d_unswapped - d_swapped
                     if d_unswapped <= 0 or d_swapped >= 0.75 * d_unswapped or saving < 0.15:
                         continue
-                    ba, bb = colour_before(a, t_prev), colour_before(b, t_prev)
-                    aa, ab = colour_after(a, t_cur), colour_after(b, t_cur)
+                    dt = t_cur - t_prev
+                    tol = min(0.05, 0.4 * dt)
+                    ba, bb = colour_before(a, t_prev, tol), colour_before(b, t_prev, tol)
+                    aa, ab = colour_after(a, t_cur, tol), colour_after(b, t_cur, tol)
                     opposite_before = ba is not None and bb is not None and ba != bb
                     a_flipped = opposite_before and aa == bb
                     b_flipped = opposite_before and ab == ba
@@ -405,14 +416,33 @@ def _deduplicate_window_tracks(window_map, stone_radius_m, *, delivered=None, pr
     return kept, merged
 
 
+def _resolve_raw_to_logical(panel_swaps, raw_tid, ref_t):
+    """Map a raw tracker ID at ref_t to its logical ID after earlier in-place swaps."""
+    if not panel_swaps:
+        return raw_tid
+    l2r = {}
+    for swap_t, a, b in panel_swaps:
+        if swap_t <= ref_t + 1e-9:
+            ra, rb = l2r.get(a, a), l2r.get(b, b)
+            l2r[a], l2r[b] = rb, ra
+    r2l = {raw: log for log, raw in l2r.items()}
+    return r2l.get(raw_tid, raw_tid)
+
+
 def effect(record, tracks, *, house_radius_m, stone_radius_m, hog_y_by_panel, settings, search_end_s,
            colours=None, groups=None, registered_times=None, delivered_colour_hint=None,
-           mutate_state=False):
+           mutate_state=False, swap_history=None):
     proposal = record['proposal']
     base = {'event_id': record['event_id'], 'crossing_time_s': record['crossing_time_s']}
     if 'time_s' not in proposal:
         return {**base, 'status': 'unresolved', 'reason': proposal.get('reason')}
-    panel, delivered = proposal['panel'], proposal['receiving_tracker_id']
+    panel = proposal['panel']
+    raw_delivered = proposal['receiving_tracker_id']
+    delivered = (
+        _resolve_raw_to_logical(swap_history.get(panel, []), raw_delivered, record['crossing_time_s'])
+        if mutate_state and swap_history is not None
+        else raw_delivered
+    )
     raw_panel_tracks = tracks.get(panel, {})
     if delivered not in raw_panel_tracks:
         return {**base, 'status': 'unresolved', 'reason': 'delivered_track_missing_from_observations'}
@@ -467,6 +497,10 @@ def effect(record, tracks, *, house_radius_m, stone_radius_m, hog_y_by_panel, se
         stone_radius_m, region, delivered_colour_hint=delivered_colour_hint,
     )
     if swaps_repaired:
+        if mutate_state and swap_history is not None:
+            panel_swaps = swap_history.setdefault(panel, [])
+            for sw in swaps_repaired:
+                panel_swaps.append((float(sw['swap_time_s']), sw['tracker_ids'][0], sw['tracker_ids'][1]))
         settle = quiet_interval(panel_tracks, delivered, arrival, search_end_s, region, settings,
                                 registered_times=registered_times) or settle
     minimum = settings['minimum_window_samples']
@@ -490,7 +524,7 @@ def effect(record, tracks, *, house_radius_m, stone_radius_m, hog_y_by_panel, se
             hog_abs = abs(hog_y_by_panel[panel])
             first_near_hog = next(
                 (t for t, p in panel_tracks[delivered]
-                 if p is not None and abs(p[1]) <= hog_abs + 0.5),
+                 if t >= arrival - 1e-6 and p is not None and abs(p[1]) <= hog_abs + 0.5),
                 None,
             )
             limit_end = (first_near_hog - settings['before_guard_s']
@@ -520,18 +554,39 @@ def effect(record, tracks, *, house_radius_m, stone_radius_m, hog_y_by_panel, se
     duplicates_merged = merged_before + merged_after
     links = {k: (k, 'same_tracker') for k in before if k in after}
     # Two distinct stone centres cannot lie within one stone radius of each other.
-    free = [k for k in after if k not in before and k != delivered]
-    for old in sorted(set(before)-set(links)):
-        near = [k for k in free if math.dist(before[old]['position_m'], after[k]['position_m']) < stone_radius_m]
-        if len(near) == 1:
-            links[old] = (near[0], 'stationary_position'); free.remove(near[0])
+    # Require mutual one-to-one uniqueness rather than order-dependent greedy claiming.
+    unlinked_before = sorted(set(before) - set(links))
+    free_after = [k for k in after if k not in before and k != delivered]
+    before_to_after = {
+        old: [k for k in free_after if math.dist(before[old]['position_m'], after[k]['position_m']) < stone_radius_m]
+        for old in unlinked_before
+    }
+    after_to_before = {
+        k: [old for old in unlinked_before if k in before_to_after[old]]
+        for k in free_after
+    }
+    ambiguous_stationary_links = []
+    for old in unlinked_before:
+        cands = before_to_after[old]
+        if len(cands) == 1 and len(after_to_before[cands[0]]) == 1:
+            links[old] = (cands[0], 'stationary_position')
+        elif cands:
+            ambiguous_stationary_links.append({
+                'before_tracker_id': old,
+                'candidate_after_tracker_ids': cands,
+                'competing_before_tracker_ids': sorted({b_id for k in cands for b_id in after_to_before[k]}),
+                'reason': 'ambiguous_non_unique_stationary_link',
+            })
 
     # Recover resting in-play stones temporarily occluded by a player/sweeper during
     # the 2 s settle window when directly re-observed stationary at the exact same
     # position (< 0.10 m) shortly after settle and strictly before the next throw.
+    # Enforce mutual one-to-one uniqueness across unlinked before-stones.
     occluded_recovered = []
     reappear_limit = min(settle[1] + 15.0, search_end_s)
     if reappear_limit > settle[1] + 0.4:
+        occ_candidates = {}
+        occ_all_tids = {}
         for old in sorted(set(before) - set(links)):
             p0 = before[old]['position_m']
             if not region(p0):
@@ -540,6 +595,7 @@ def effect(record, tracks, *, house_radius_m, stone_radius_m, hog_y_by_panel, se
                 continue
             old_col, _ = colour_at(working_colours, old, before_end, not_after=True)
             best = None
+            matched_tids = []
             for re_tid, samps in panel_tracks.items():
                 if re_tid in after or re_tid == delivered:
                     continue
@@ -560,20 +616,38 @@ def effect(record, tracks, *, house_radius_m, stone_radius_m, hog_y_by_panel, se
                 re_col, _ = colour_at(working_colours, re_tid, re_mid)
                 if old_col and re_col and old_col != re_col:
                     continue
+                matched_tids.append(re_tid)
                 cand = (near_pts[0][0], re_tid, centre, len(near_pts), scat, near_pts[-1][0])
                 if best is None or cand[0] < best[0]:
                     best = cand
             if best is not None:
-                t0, re_tid, centre, n_pts, scat, t1 = best
-                after[re_tid] = {'position_m': centre, 'samples': n_pts, 'scatter_m': scat}
-                links[old] = (re_tid, 'reappeared_after_settle_occlusion')
-                occluded_recovered.append({
-                    'before_tracker_id': old, 'after_tracker_id': re_tid,
-                    'position_before_m': p0, 'position_reappeared_m': centre,
-                    'distance_m': round(math.dist(p0, centre), 4),
-                    'reappeared_window_s': [round(t0, 3), round(t1, 3)],
-                    'samples': n_pts, 'scatter_m': round(scat, 4),
+                occ_candidates[old] = best
+                occ_all_tids[old] = matched_tids
+        re_tid_claimants = {}
+        for old, tids in occ_all_tids.items():
+            for re_tid in tids:
+                re_tid_claimants.setdefault(re_tid, []).append(old)
+        for old in sorted(occ_candidates):
+            t0, re_tid, centre, n_pts, scat, t1 = occ_candidates[old]
+            claimants = re_tid_claimants.get(re_tid, [])
+            if len(claimants) != 1:
+                ambiguous_stationary_links.append({
+                    'before_tracker_id': old,
+                    'candidate_after_tracker_ids': [re_tid],
+                    'competing_before_tracker_ids': sorted(claimants),
+                    'reason': 'ambiguous_occlusion_recovery',
                 })
+                continue
+            p0 = before[old]['position_m']
+            after[re_tid] = {'position_m': centre, 'samples': n_pts, 'scatter_m': scat}
+            links[old] = (re_tid, 'reappeared_after_settle_occlusion')
+            occluded_recovered.append({
+                'before_tracker_id': old, 'after_tracker_id': re_tid,
+                'position_before_m': p0, 'position_reappeared_m': centre,
+                'distance_m': round(math.dist(p0, centre), 4),
+                'reappeared_window_s': [round(t0, 3), round(t1, 3)],
+                'samples': n_pts, 'scatter_m': round(scat, 4),
+            })
 
     def house(position):
         return max(0., math.hypot(*position)-stone_radius_m) <= house_radius_m
@@ -584,9 +658,15 @@ def effect(record, tracks, *, house_radius_m, stone_radius_m, hog_y_by_panel, se
         noise = max(b['scatter_m'], a['scatter_m']) if b and a else None
         middle = (settle[0]+settle[1])/2
         if b:
-            colour, switched = colour_at(working_colours, old, before_end, not_after=True)
+            colour, switched, used_fallback = colour_at(
+                working_colours, old, before_end, not_after=True, return_fallback=True
+            )
             later, later_switched = colour_at(working_colours, new, middle) if a else (None, None)
-            colour_basis = 'last_track_sample_before_arrival'
+            colour_basis = (
+                'first_track_sample_after_arrival_fallback'
+                if used_fallback
+                else 'last_track_sample_before_arrival'
+            )
             if colour is None and later is not None:
                 colour, switched = later, later_switched
                 colour_basis = 'linked_after_track_sample_nearest_settled_board'
@@ -626,10 +706,30 @@ def effect(record, tracks, *, house_radius_m, stone_radius_m, hog_y_by_panel, se
              for s in stones if s['in_play_after']]
     points = points_lying(board, house_radius_m=house_radius_m, stone_radius_m=stone_radius_m,
                           groups=groups) if groups else None
+    in_house_colour_warnings = [
+        {
+            'tracker_id': s['after_tracker_id'],
+            'colour_used': s['colour'],
+            'colour_basis': s['colour_basis'],
+            'colour_differs_after_throw': bool(s['colour_differs_after_throw']),
+            'colour_differs_along_track': bool(s['colour_differs_along_track']),
+        }
+        for s in stones
+        if s['in_play_after'] and s['touches_house_after']
+        and (s['colour_differs_after_throw'] or s['colour_differs_along_track'])
+    ]
     for s in stones:
         if s['change'] == 'moved' and s['after_tracker_id'] != s['before_tracker_id']:
             moving.add(s['after_tracker_id'])
+    points_summary = None
+    if points is not None:
+        points_summary = {
+            k: points[k]
+            for k in ['conditional_points_by_group', 'unresolved_observations', 'status', 'overlapping_button_projection']
+        }
+        points_summary['in_house_colour_warnings'] = in_house_colour_warnings
     return {**base, 'status': 'review_proposal', 'panel': panel, 'delivered_tracker_id': delivered,
+            **({'raw_delivered_tracker_id': raw_delivered} if delivered != raw_delivered else {}),
             'delivered_colour': delivered_colour,
             'arrival_time_s': arrival,
             'before_window_s': [round(before_start, 3), round(before_end, 3)],
@@ -643,13 +743,13 @@ def effect(record, tracks, *, house_radius_m, stone_radius_m, hog_y_by_panel, se
                         'after': sum(bool(s['in_play_after']) for s in stones),
                         'changed': sum(s['change'] != 'unchanged' and bool(s['in_play_before'] or s['in_play_after'])
                                        for s in stones)},
-            'points_lying_after': points and {k: points[k] for k in
-                                               ['conditional_points_by_group', 'unresolved_observations', 'status']},
+            'points_lying_after': points_summary,
             'settle_selection': 'Earliest window with no net in-play stone displacement after arrival.',
             'superseded_motion_proposal_interval_s': proposal.get('stationary_interval_s'),
             'collision_swaps_repaired': swaps_repaired,
             'duplicate_tracks_merged': duplicates_merged,
             'occluded_stones_recovered': occluded_recovered,
+            'ambiguous_stationary_links': ambiguous_stationary_links,
             'tracks_with_inconsistent_colour': [s['after_tracker_id'] if s['after_tracker_id'] is not None
                                            else s['before_tracker_id'] for s in stones
                                            if s['colour_differs_along_track']
@@ -714,10 +814,10 @@ function showSpin(e){const box=document.querySelector('#spinBox'),obs=document.q
  }else obs.textContent='Observed sending-view spin: unavailable ('+(s.basis||s.reason||s.status||'no clear peak')+').';
  const m=r.modeled_whole_throw_estimate;
  mod.textContent=m?'Modeled whole-throw extrapolation (not observed): ~'+m.estimated_turns+' turns over '+m.travel_duration_s.toFixed(1)+' s travel (constant-rate assumption).':'Whole-throw extrapolation unavailable.';
- const strip=s.filmstrip||rc.filmstrip;if(strip){img.src='spin/'+encodeURIComponent(strip);img.hidden=false}else{img.removeAttribute('src');img.hidden=true}}
+ const strip=useRec?(rc.filmstrip||null):(s.filmstrip||rc.filmstrip);if(strip){img.src='spin/'+encodeURIComponent(strip);img.hidden=false}else{img.removeAttribute('src');img.hidden=true}}
 function show(seek=true){const e=current(),status=document.querySelector('#status'),points=document.querySelector('#points'),table=document.querySelector('#changes'),ctxEl=document.querySelector('#context');
  table.innerHTML='';points.textContent='';stopAt=null;
- const mc=e.match_context;ctxEl.textContent=mc?('Inferred End '+mc.end_index+' · Throw #'+mc.throw_in_end+(mc.team?' · '+mc.team:'')+(mc.rock_pair?' · Rule-based Rock Pair '+mc.rock_pair:'')+(mc.kinematics?' · Rec speed '+mc.kinematics.receiving_mean_speed_m_s+' m/s'+(mc.kinematics.lateral_curl_m!==null?' · Curl '+mc.kinematics.lateral_curl_m.toFixed(2)+' m':''):'')):'';
+ const mc=e.match_context;ctxEl.textContent=mc?('Inferred End '+mc.end_index+' · Throw #'+mc.throw_in_end+(mc.team?' · '+mc.team:'')+(mc.rock_pair?' · Rule-based Rock Pair '+mc.rock_pair:'')+(mc.kinematics&&mc.kinematics.receiving_mean_speed_m_s!=null?' · Rec speed '+mc.kinematics.receiving_mean_speed_m_s+' m/s'+(mc.kinematics.lateral_curl_m!==null?' · Curl '+mc.kinematics.lateral_curl_m.toFixed(2)+' m':''):'')):'';
  showSpin(e);
  if(e.status==='unresolved'){status.textContent='No board change available: '+e.reason+'.';if(seek)video.currentTime=e.crossing_time_s;draw(null);return}
  status.textContent='Arrives '+e.arrival_time_s.toFixed(1)+' s · board after '+e.settle_interval_s[0].toFixed(1)+'–'+e.settle_interval_s[1].toFixed(1)+' s · in play '+e.in_play.before+' → '+e.in_play.after+
@@ -815,6 +915,7 @@ def run(*, public_run, states=None, config_path, match_config, output, video=Non
     repaired_colours = ({panel: _clone_colours(c) for panel, c in colours.items()}
                         if colours else None)
     ends = [r['crossing_time_s'] for r in records[1:]]+[protocol['source_interval_s'][1]]
+    swap_history = {}
     events = []
     for r, end in zip(records, ends):
         panel = r['proposal'].get('panel')
@@ -828,6 +929,7 @@ def run(*, public_run, states=None, config_path, match_config, output, video=Non
             registered_times=registered.get(panel),
             delivered_colour_hint=hint,
             mutate_state=True,
+            swap_history=swap_history,
         ))
     step_s = (protocol['sample_step_frames'] / protocol['source_fps']
               if protocol.get('sample_step_frames') and protocol.get('source_fps') else None)

@@ -44,3 +44,22 @@ def test_invalid_and_duplicate_inputs_rejected():
         score([stone('a', 1, 'red'), stone('a', 2, 'red')])
     with pytest.raises(ValueError):
         score([stone('a', float('nan'), 'red')])
+
+
+def test_button_clamped_zero_surface_tie_broken_by_centre_distance_and_flagged():
+    r = score([stone('a', 0.02, 'red'), stone('b', 0.14, 'yellow')])
+    assert r['conditional_points_by_group'] == {'red': 1, 'yellow': 0}
+    assert r['overlapping_button_projection'] is True
+
+    exact_btn = score([stone('a', 0.05, 'red'), stone('b', -0.05, 'yellow')])
+    assert exact_btn['conditional_points_by_group'] == {'red': 0, 'yellow': 0}
+    assert exact_btn['overlapping_button_projection'] is True
+
+    single_btn = score([stone('a', 0.02, 'red'), stone('b', 0.5, 'yellow')])
+    assert single_btn['conditional_points_by_group'] == {'red': 1, 'yellow': 0}
+    assert single_btn['overlapping_button_projection'] is False
+
+    # Non-zero exact surface ties stay tied even with different centre distances.
+    surf_tie = score([stone('a', 1.0, 'red', radius_m=0.14), stone('b', 1.01, 'yellow', radius_m=0.15)])
+    assert surf_tie['conditional_points_by_group'] == {'red': 0, 'yellow': 0}
+    assert surf_tie['overlapping_button_projection'] is False

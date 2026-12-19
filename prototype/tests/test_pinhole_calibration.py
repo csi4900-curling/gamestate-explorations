@@ -53,3 +53,52 @@ def test_withheld_landmark_does_not_change_camera_optimisation():
     assert failed['status']=='rejected'
     np.testing.assert_allclose(failed['camera_model']['projection_xyz_up_to_normalized_source'],
                                result['camera_model']['projection_xyz_up_to_normalized_source'])
+
+
+def test_refine_camera_uses_l2_reprojection_gate_matching_fit_panel():
+    spec, _, _, _ = physical_fixture('left')
+    # Shift one withheld check landmark by (+4.8, +4.8) px at 1080p:
+    # L_inf = 4.8 <= 6.0, L_2 = hypot(4.8, 4.8) = 6.79 > 6.0, metric error < 0.15 m.
+    changed = copy.deepcopy(spec)
+    changed['check_points'][0]['pixel_normalized'][0] += 4.8 / 1920.0
+    changed['check_points'][0]['pixel_normalized'][1] += 4.8 / 1080.0
+    fitted = fit_panel(changed, 'left')
+    assert fitted['status'] == 'rejected'
+    assert fitted['maximum_check_error_m'] < 0.15
+    assert fitted['maximum_check_reprojection_px_at_1080p'] == pytest.approx(np.hypot(4.8, 4.8), abs=1e-2)
+    refined = refine_camera(fitted)
+    assert refined['status'] == 'rejected'
+    assert refined['maximum_check_reprojection_px_at_1080p'] == pytest.approx(np.hypot(4.8, 4.8), abs=1e-2)
+    assert 'Withheld markings fail the physical camera image check' in refined['reasons']
+
+
+def test_refine_camera_updates_guide_residual_and_checks_curve_depth():
+    spec, P, _, _ = physical_fixture('left')
+    # Perturb a guide endpoint slightly so the refined pinhole camera has a nonzero guide residual.
+    spec = copy.deepcopy(spec)
+    spec['parallel_lines'][0][0][0] += 1.5 / 1920.0
+    fitted = fit_panel(spec, 'left')
+    fitted['parallel_guide_max_residual_px_at_1080p'] = 999.0
+    refined = refine_camera(fitted)
+    assert refined['parallel_guide_max_residual_px_at_1080p'] is not None
+    assert refined['parallel_guide_max_residual_px_at_1080p'] < 6.0
+
+    # Also verify curve-mode observations pass positive depth check cleanly.
+    G = P[:, [0, 1, 3]]
+    fit = []; checks = []
+    for kind, r in [('outer_ring', 1.829), ('middle_ring', 1.219)]:
+        for angle in range(0, 360, 30):
+            world = r * np.array([np.cos(np.deg2rad(angle)), np.sin(np.deg2rad(angle))])
+            pt = {'feature_id': kind, 'pixel_normalized': (project(G, [world])[0] / [1920, 1080]).tolist()}
+            (checks if angle % 90 == 30 else fit).append(pt)
+    for x in [-1.2, -0.5, 0.5, 1.2]:
+        fit.append({'feature_id': 'hog_line', 'pixel_normalized': (project(G, [[x, -6.401]])[0] / [1920, 1080]).tolist()})
+    for x in [-0.8, 0.8]:
+        checks.append({'feature_id': 'hog_line', 'pixel_normalized': (project(G, [[x, -6.401]])[0] / [1920, 1080]).tolist()})
+    for y in [-2.5, -4.5]:
+        fit.append({'feature_id': 'centre_line', 'pixel_normalized': (project(G, [[0, y]])[0] / [1920, 1080]).tolist()})
+    for y in [-3.0, -5.0]:
+        checks.append({'feature_id': 'centre_line', 'pixel_normalized': (project(G, [[0, y]])[0] / [1920, 1080]).tolist()})
+    curve_spec = {'fit_points': fit, 'check_points': checks, 'parallel_lines': spec['parallel_lines']}
+    curve_ref = refine_camera(fit_panel(curve_spec, 'left'))
+    assert curve_ref['status'] == 'checks_passed', curve_ref['reasons']

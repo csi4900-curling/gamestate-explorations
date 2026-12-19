@@ -40,8 +40,10 @@ def panel_features(image, panel, exclude_mask=None, *, scale=1.0, nfeatures=1800
     if scale != 1.0:
         nw, nh = round(960 * scale), round(1080 * scale)
         work = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_AREA)
+        sx, sy = 960.0 / nw, 1080.0 / nh
     else:
         work = crop
+        sx, sy = 1.0, 1.0
     hsv = cv2.cvtColor(work, cv2.COLOR_BGR2HSV)
     mask = ((hsv[:, :, 2] > 110) & ((hsv[:, :, 1] < 110) |
             ((hsv[:, :, 0] > 85) & (hsv[:, :, 0] < 135)))).astype('uint8') * 255
@@ -52,8 +54,7 @@ def panel_features(image, panel, exclude_mask=None, *, scale=1.0, nfeatures=1800
         mask[panel_exclude > 0] = 0
     kp, desc = cv2.SIFT_create(nfeatures=nfeatures, contrastThreshold=.01).detectAndCompute(
         cv2.cvtColor(work, cv2.COLOR_BGR2GRAY), mask)
-    inv_scale = 1.0 / scale
-    points = np.array([(k.pt[0]*inv_scale + offset, k.pt[1]*inv_scale) for k in kp], np.float32).reshape(-1, 2)
+    points = np.array([(k.pt[0] * sx + offset, k.pt[1] * sy) for k in kp], np.float32).reshape(-1, 2)
     return points, desc
 
 
@@ -85,17 +86,25 @@ def register(reference_features, current_features, *, mutual=False):
     if matrix is None:
         return None, {**evidence, 'status': 'alignment_unverified', 'reason': 'Similarity registration failed'}
     A = np.vstack([matrix, [0., 0., 1.]])
+    if not np.isfinite(A).all():
+        return None, {**evidence, 'status': 'alignment_unverified', 'reason': 'Invalid camera motion'}
     inside = inliers.ravel().astype(bool)
-    unique = np.unique(np.round(first[~hold][inside], 3), axis=0)
-    span = np.ptp(unique, axis=0) if len(unique) else np.zeros(2)
+    unique_ref = np.unique(np.round(first[~hold][inside], 3), axis=0)
+    span_ref = np.ptp(unique_ref, axis=0) if len(unique_ref) else np.zeros(2)
+    unique_cur = np.unique(np.round(second[~hold][inside], 3), axis=0)
+    span_cur = np.ptp(unique_cur, axis=0) if len(unique_cur) else np.zeros(2)
     errors = np.linalg.norm(project(A, first[hold]) - second[hold], axis=1)
     fraction = float(np.mean(errors <= 4.5))
-    evidence.update(unique_fit_inliers=len(unique), inlier_span_px_at_1080p=span.tolist(),
+    evidence.update(unique_fit_inliers=len(unique_ref), inlier_span_px_at_1080p=span_ref.tolist(),
+                    current_unique_fit_inliers=len(unique_cur), current_inlier_span_px_at_1080p=span_cur.tolist(),
                     heldout_median_error_px_at_1080p=float(np.median(errors)),
                     heldout_supported_fraction=fraction, reference_to_current=A.tolist())
-    if len(unique) < 12 or span[0] < .25*960 or span[1] < .12*1080 or fraction < .5:
+    if (len(unique_ref) < 12 or span_ref[0] < .25*960 or span_ref[1] < .12*1080
+            or len(unique_cur) < 12 or span_cur[0] < .25*960 or span_cur[1] < .12*1080
+            or fraction < .5):
         return None, {**evidence, 'status': 'alignment_unverified', 'reason': 'Registration support or withheld matches fail'}
-    if not np.isfinite(A).all() or np.linalg.det(A[:2, :2]) <= 0:
+    det = float(np.linalg.det(A[:2, :2]))
+    if not np.isfinite(det) or not (0.25 <= det <= 4.0):
         return None, {**evidence, 'status': 'alignment_unverified', 'reason': 'Invalid camera motion'}
     return A, {**evidence, 'status': 'source_calibration_registered', 'physical_accuracy_verified': False}
 
@@ -125,7 +134,7 @@ class CalibratedCameraGeometry:
         self.wall_seconds = 0.
         self._current = {}
         self.foreground=None;reference_masks={}
-        if foreground_checkpoint is not None:
+        if foreground_checkpoint is not None and self.alignment == 'static_feature_similarity':
             from prototype.camera_foreground import CameraForeground
             self.foreground=CameraForeground(foreground_checkpoint,foreground_sha256)
         for asset in self.bundle['calibrations']:
@@ -170,8 +179,23 @@ class CalibratedCameraGeometry:
         image = frame if frame.shape[:2] == (1080, 1920) else cv2.resize(frame, (1920, 1080))
         result = {}; self._current = {}
         active_anchors = {}
+        tol = 1e-8
         for panel in ('left', 'right'):
-            anchors = [a for a in self.anchors if a['panel'] == panel and a['interval'][0] <= time_s < a['interval'][1]]
+            panel_anchors = [a for a in self.anchors if a['panel'] == panel]
+            anchors = [a for a in panel_anchors if a['interval'][0] <= time_s < a['interval'][1]]
+            if len(anchors) > 1:
+                anchors_sorted = sorted(anchors, key=lambda a: (a['interval'][0], a['interval'][1]))
+                if all(anchors_sorted[i]['interval'][1] - anchors_sorted[i + 1]['interval'][0] <= tol
+                       for i in range(len(anchors_sorted) - 1)):
+                    anchors = [anchors_sorted[-1]]
+            elif not anchors:
+                tol_anchors = [a for a in panel_anchors if a['interval'][0] - tol <= time_s <= a['interval'][1] + tol]
+                if tol_anchors:
+                    anchors = [min(tol_anchors, key=lambda a: (
+                        0.0 if a['interval'][0] <= time_s <= a['interval'][1]
+                        else min(abs(time_s - a['interval'][0]), abs(time_s - a['interval'][1])),
+                        -a['interval'][0],
+                    ))]
             if len(anchors) != 1:
                 result[panel] = None, {'status': 'calibration_required', 'reason': 'No unambiguous calibration interval'}, None
                 self.counts[panel+':calibration_required'] += 1
@@ -193,31 +217,36 @@ class CalibratedCameraGeometry:
                 fast_results = {p: f.result() for p, f in futs.items()}
             else:
                 fast_results = {p: run_fast(p) for p in active_anchors}
-        elif self.foreground is not None and active_anchors:
+        elif self.alignment == 'static_feature_similarity' and self.foreground is not None and active_anchors:
             foreground = self.foreground.mask(image)
         for panel, anchor in active_anchors.items():
             try:
                 inverse_alignment=np.eye(3)
+                mask_applied = False
                 if self.alignment=='static_feature_similarity':
                     if panel in fast_results:
                         A, diagnostic = fast_results[panel]
                         if A is not None:
                             self.fast_accepted += 1
                             diagnostic['registration_tier'] = f'fast_scale_{self.fast_scale:g}'
+                            mask_applied = False
                         else:
                             self.fallback_attempts += 1
                             if self.foreground is not None and foreground is None:
                                 foreground = self.foreground.mask(image)
                             A, diagnostic = register(anchor['features'], panel_features(image, panel, foreground))
                             diagnostic['registration_tier'] = 'full_res_fallback'
+                            mask_applied = foreground is not None
                     else:
                         A,diagnostic=register(anchor['features'],panel_features(image,panel,foreground))
+                        mask_applied = foreground is not None
                     supported=A is not None
                     if supported:
                         scale=np.diag([1/3.,1/3.,1.])
                         inverse_alignment=np.linalg.inv(scale@A@np.linalg.inv(scale))
                 else:
                     supported, diagnostic = anchor['verifier'].check(image)
+                    mask_applied = False
                 H=anchor['H']@inverse_alignment if supported else None
                 prior=(self.camera_prior(anchor['record'],anchor['H'],H,
                        (0,0,320,360) if panel=='left' else (320,0,640,360),np.linalg.inv(inverse_alignment))
@@ -227,6 +256,7 @@ class CalibratedCameraGeometry:
                 diagnostic.update(calibration_id=anchor['id'], calibration_origin='explicit_operator_markings',
                                   calibration_frame_s=anchor['record']['frame']['time_s'],
                                   projection_scope=anchor['record']['projection_scope'],
+                                  foreground_mask_applied=mask_applied,
                                   no_new_calibration_fit=True)
                 result[panel] = H, diagnostic, prior
                 self.counts[panel+':'+diagnostic['status']] += 1
@@ -245,10 +275,35 @@ class CalibratedCameraGeometry:
         if panel not in self._current:
             return False, 'alignment_unavailable'
         anchor, current_to_anchor = self._current[panel]
-        if anchor['record']['projection_scope'] in ('perspective_constrained','operator_template_alignment'):
+        record = anchor['record']
+        # Positive-depth (cheirality) check relative to tee (0, 0, 0, 1):
+        # reject pixels on or above the horizon (projecting behind the camera).
+        plane = None
+        H_current = None
+        if record.get('camera_model'):
+            P_anchor = np.asarray(record['camera_model']['projection_xyz_up_to_normalized_source'], float)
+            P_current = np.linalg.inv(current_to_anchor) @ P_anchor
+            plane = P_current[:, [0, 1, 3]]
+            H_current = np.linalg.inv(plane)
+        elif 'H' in anchor or record.get('H_normalized_source_to_local_m') is not None:
+            H_anchor = anchor['H'] if 'H' in anchor else np.asarray(record['H_normalized_source_to_local_m'], float)
+            H_current = H_anchor @ current_to_anchor
+            plane = np.linalg.inv(H_current)
+        if plane is not None and H_current is not None:
+            try:
+                xy = project(H_current, [normalized_pixel])[0]
+            except (ValueError, np.linalg.LinAlgError, FloatingPointError):
+                return False, 'behind_camera'
+            tee_depth = float(plane[2, 2])
+            pt_depth = float(plane[2, 0] * xy[0] + plane[2, 1] * xy[1] + plane[2, 2])
+            if (not np.isfinite(tee_depth) or not np.isfinite(pt_depth)
+                    or abs(tee_depth) <= 1e-6 or abs(pt_depth) <= 1e-6
+                    or pt_depth * tee_depth <= 0.0):
+                return False, 'behind_camera'
+        if record['projection_scope'] in ('perspective_constrained', 'operator_template_alignment'):
             return True, 'supported'
         p = project(current_to_anchor, [normalized_pixel])[0] / [640., 360.]
-        hull = np.asarray(anchor['record']['image_hull_normalized'], np.float32)
+        hull = np.asarray(record['image_hull_normalized'], np.float32)
         inside = cv2.pointPolygonTest(hull, tuple(map(float, p)), False) >= 0
         return inside, 'supported' if inside else 'outside_calibrated_region'
 

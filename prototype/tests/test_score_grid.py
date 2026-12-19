@@ -32,3 +32,15 @@ def test_active_end_is_read_only_from_explicit_marker_not_completed_cells():
     assert r['current_end_evidence']['team_row']=='CAN'
     tokens[-1]=token('01',[15,20,55,30])
     assert parse_end_cells(tokens,['CAN','SWE'])['current_end'] is None
+
+
+def test_configured_punctuated_team_labels_match_normalized_ocr_tokens():
+    tokens=[
+        token('END',[0,0,10,10]),token('1',[20,0,30,10]),token('2',[40,0,50,10]),
+        token('USA',[0,20,10,30]),token('KORW',[0,40,10,50]),
+        token('2',[20,20,30,30]),token('0>',[15,40,55,50]),
+    ]
+    r=parse_end_cells(tokens,['U.S.A.','kor-w'])
+    assert r['end_score_cells']['1']['U.S.A.']['value']==2
+    assert r['current_end']==2
+    assert r['current_end_evidence']['team_row']=='kor-w'
