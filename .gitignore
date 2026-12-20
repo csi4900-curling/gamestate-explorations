@@ -1,6 +1,5 @@
 .venv/
 .venv-tracking/
-models/cotracker3/*.pth
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -17,15 +16,16 @@ __pycache__/
 *.mkv
 *.mov
 prototype/uploads/
-validation/smoke/
-validation/before/
 dist/
-validation/unpacked/
 
-# Isolated learned detector runtime and externally shared checkpoint.
+# Active runtime assets (KEEP ON DISK: required by prototype/config/workbench.json and match config).
 .venv-detector/
-research/shared-stone-detector-2026-10-22/*.pt
+models/camera-foreground/
+research/shared-stone-detector-2026-10-22/
 workbench-data/
+
+# Local validation runs and experiment evidence archives (PRESERVED ON DISK; tracked files under validation/ remain tracked).
+validation/*
 
 # Local archive only: exceeds the GitHub file-size limit. Its manifest and checksum stay tracked.
 demo-freeze-*.tar
