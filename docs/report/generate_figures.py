@@ -466,7 +466,7 @@ def make_fig3_evaluation() -> None:
 
     ax2.set_xticks(ends)
     ax2.set_xticklabels([f"End {e}" for e in ends])
-    ax2.set_ylim(-3.3, 5.1)
+    ax2.set_ylim(-3.85, 5.1)
     ax2.set_ylabel("Signed End Score (+CHN / -ITA)")
     ax2.set_title("(b) CHN-ITA Board Score (Zero OCR)")
     ax2.legend(loc="lower left", frameon=True, framealpha=0.94, fontsize=6.8)
